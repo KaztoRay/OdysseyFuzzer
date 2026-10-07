@@ -3,6 +3,7 @@
 macOS XNU로 이어지는 IOKit 사용자 클라이언트와 IOSurface API를 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 유효한 표면을 만들고 잠금, 조회, 속성 직렬화, Mach 포트 공유 경로를 시험합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
 
 Apple Security Bounty의 분류 및 제출 증빙과의 관계는 [BOUNTY.md](BOUNTY.md)에 정리했습니다.
+전용 Mac에서 측정한 실행 결과는 [RESULTS.md](RESULTS.md)에 기록합니다.
 
 ## 빌드와 점검
 
@@ -39,14 +40,14 @@ make test
 
 `pending-N.case`는 정상 종료 뒤에도 남으므로, 그 파일만으로 패닉을 입증할 수는 없습니다. 실제 패닉 리포트, 발생 시각, 해당 입력의 반복 재현 결과를 함께 확인해야 합니다.
 
-IOSurface의 구조화된 API 경로를 시험하려면 다음 명령을 사용합니다. 표면 할당량은 입력당 최대 1 MiB로 제한합니다.
+IOSurface의 구조화된 API 경로를 시험하려면 다음 명령을 사용합니다. 입력의 명시적 할당 크기와 보수적으로 계산한 행·평면·오프셋 크기는 각각 1 MiB를 넘지 않도록 제한합니다. 실제 IOSurface 할당에는 시스템 정렬과 내부 메타데이터가 더해질 수 있습니다.
 
 ```sh
 ./build/odyssey-surface fuzz --duration 3600 --workdir runs/IOSurface-structured
 ./build/odyssey-surface replay --case runs/IOSurface-structured/pending-surface-0.case
 ```
 
-여러 프로세스로 실행하려면 `python3 scripts/surface-campaign.py --workers 2 --duration 300`을 사용합니다. 워커별 마지막 입력을 별도 파일에 남기고 코퍼스 디렉터리를 공유합니다.
+여러 프로세스로 실행하려면 `python3 scripts/surface-campaign.py --workers 2 --duration 300`을 사용합니다. 워커별 마지막 입력을 별도 파일에 남기고 코퍼스 디렉터리를 공유합니다. 이전 IOSurface 코퍼스 중 현재 크기 제한을 통과하는 입력은 시작 시 한 번 재실행해 성공 여부를 기록합니다. 이후에는 표면 생성에 성공한 입력을 변이의 출발점으로 더 자주 선택합니다. 크기 제한을 넘는 과거 입력은 삭제하지 않고 건너뜁니다.
 
 여러 클라이언트를 순회하려면 캠페인 실행기를 사용합니다. 대상마다 별도 코퍼스를 유지하며, `--cycles 0`은 중단할 때까지 반복합니다. 기본 대상 파일은 테스트 Mac에서 관찰한 Apple IOKit 진입점으로 제한합니다.
 
@@ -65,7 +66,7 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
 python3 scripts/collect-panics.py runs/IOHIDSystem-1
 ```
 
-최근 실행 시작 이후 생성된 `.panic` 리포트와 각 워커의 마지막 입력을 `runs/IOHIDSystem-1/panics/`에 복사합니다. 리포트는 SHA-256으로 중복을 식별합니다. 리포트가 다른 형식으로 저장되는 macOS 버전이라면 원본을 별도로 보관하세요.
+최근 실행 시작 이후 생성된 `.panic` 리포트와 이름이 `Kernel-`, `Kernel_`, `panic-`, `panic_`으로 시작하는 `.ips` 리포트, 해당 실행에서 갱신된 각 워커의 마지막 입력을 `runs/IOHIDSystem-1/panics/`에 복사합니다. 리포트는 SHA-256으로 중복을 식별합니다. 패닉 리포트가 없으면 manifest 상태는 `no_panic_report`입니다. 리포트가 다른 형식으로 저장되는 macOS 버전이라면 원본을 별도로 보관하세요.
 
 ## 원격 스모크 테스트
 

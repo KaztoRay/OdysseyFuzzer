@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <inttypes.h>
+#include <stddef.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -18,15 +19,17 @@
 #include <unistd.h>
 
 #define CASE_MAGIC 0x4f445953U
-#define CASE_VERSION 1U
+#define CASE_VERSION 2U
 #define MAX_CASES 10000
 #define MAX_ALLOC (1024U * 1024U)
+#define RESULT_OBSERVED (1U << 31)
 
 typedef struct {
     uint32_t magic, version, width, height, bytes_per_element, pixel_format;
     uint32_t optional_mask, bytes_per_row, alloc_size, offset, data_len, operation_mask;
     uint64_t feedback;
     uint8_t data[256];
+    uint32_t result_flags, result_alloc_size, result_lock, result_planes;
 } surface_case_t;
 
 typedef struct {
@@ -85,18 +88,29 @@ static bool write_all(int fd, const void *data, size_t size) {
 }
 
 static bool valid_case(const surface_case_t *tc) {
+    uint64_t row = (uint64_t)tc->width * tc->bytes_per_element;
+    if ((tc->optional_mask & 1) && tc->bytes_per_row > row) row = tc->bytes_per_row;
+    bool planar = (tc->operation_mask & 8) != 0;
+    uint64_t plane_row = planar ? ((uint64_t)(tc->width + 1) / 2) * 2 : 0;
+    uint64_t offset = (tc->optional_mask & 4) ?
+        (uint64_t)tc->offset * (planar ? 2 : 1) : 0;
     return tc->magic == CASE_MAGIC && tc->version == CASE_VERSION &&
         tc->width <= 1024 && tc->height <= 1024 &&
         tc->bytes_per_element >= 1 && tc->bytes_per_element <= 16 &&
         tc->bytes_per_row <= MAX_ALLOC && tc->alloc_size <= MAX_ALLOC &&
-        tc->offset <= MAX_ALLOC && tc->data_len <= sizeof(tc->data);
+        tc->offset <= MAX_ALLOC && tc->data_len <= sizeof(tc->data) &&
+        offset + (row + plane_row) * tc->height <= MAX_ALLOC;
 }
 
 static bool read_case(const char *path, surface_case_t *tc) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
-    bool ok = fread(tc, 1, sizeof(*tc), f) == sizeof(*tc) &&
-        fgetc(f) == EOF && valid_case(tc);
+    memset(tc, 0, sizeof(*tc));
+    size_t size = fread(tc, 1, sizeof(*tc), f);
+    bool old = size == offsetof(surface_case_t, result_flags) && tc->version == 1;
+    bool ok = (size == sizeof(*tc) || old) && fgetc(f) == EOF;
+    if (old) tc->version = CASE_VERSION;
+    ok = ok && valid_case(tc);
     fclose(f);
     return ok;
 }
@@ -151,19 +165,37 @@ static void normalize(surface_case_t *tc) {
     if (tc->width > 1024) tc->width = 1024;
     if (tc->height > 1024) tc->height = 1024;
     if (!tc->bytes_per_element || tc->bytes_per_element > 16) tc->bytes_per_element = 4;
-    uint64_t row = (uint64_t)tc->width * tc->bytes_per_element;
-    if (row && row * tc->height > MAX_ALLOC)
-        tc->height = (uint32_t)(MAX_ALLOC / row);
     if (tc->bytes_per_row > MAX_ALLOC) tc->bytes_per_row = MAX_ALLOC;
     if (tc->alloc_size > MAX_ALLOC) tc->alloc_size = MAX_ALLOC;
     if (tc->offset > MAX_ALLOC) tc->offset = MAX_ALLOC;
+    bool planar = (tc->operation_mask & 8) != 0;
+    if ((tc->optional_mask & 4) && planar && tc->offset > MAX_ALLOC / 2)
+        tc->offset = MAX_ALLOC / 2;
+    uint64_t offset = (tc->optional_mask & 4) ?
+        (uint64_t)tc->offset * (planar ? 2 : 1) : 0;
+    uint64_t row = (uint64_t)tc->width * tc->bytes_per_element;
+    if ((tc->optional_mask & 1) && tc->bytes_per_row > row) row = tc->bytes_per_row;
+    uint64_t plane_row = planar ? ((uint64_t)(tc->width + 1) / 2) * 2 : 0;
+    if (row + plane_row)
+        tc->height = (uint32_t)((uint64_t)tc->height <
+            (MAX_ALLOC - offset) / (row + plane_row) ? tc->height :
+            (MAX_ALLOC - offset) / (row + plane_row));
     if (tc->data_len > sizeof(tc->data)) tc->data_len = sizeof(tc->data);
     tc->magic = CASE_MAGIC; tc->version = CASE_VERSION; tc->feedback = 0;
+    tc->result_flags = tc->result_alloc_size = tc->result_lock = tc->result_planes = 0;
 }
 
 static void generate(surface_case_t *tc) {
-    if (corpus_count && rnd(10) < 7) *tc = *corpus[rnd(corpus_count)];
-    else {
+    if (corpus_count && rnd(10) < 7) {
+        uint32_t chosen = rnd(corpus_count);
+        if (rnd(5) != 0) {
+            for (unsigned attempt = 0; attempt < 6; attempt++) {
+                uint32_t candidate = rnd(corpus_count);
+                if (corpus[candidate]->result_flags & 1) { chosen = candidate; break; }
+            }
+        }
+        *tc = *corpus[chosen];
+    } else {
         memset(tc, 0, sizeof(*tc));
         tc->width = dims[rnd(sizeof(dims) / sizeof(dims[0]))];
         tc->height = dims[rnd(sizeof(dims) / sizeof(dims[0]))];
@@ -274,6 +306,28 @@ static result_t execute(const surface_case_t *tc) {
     return out;
 }
 
+static void record_result(surface_case_t *tc, const result_t *r) {
+    tc->result_flags = RESULT_OBSERVED | (uint32_t)r->created |
+        ((uint32_t)r->locked << 1) | ((uint32_t)r->lookup << 2) |
+        ((uint32_t)r->port << 3) | ((uint32_t)r->value_roundtrip << 4);
+    tc->result_alloc_size = r->alloc_size;
+    tc->result_lock = r->lock_result;
+    tc->result_planes = r->plane_count;
+}
+
+static bool upgrade_corpus(const config_t *cfg, int pending_fd) {
+    for (uint32_t i = 0; i < corpus_count; i++) {
+        surface_case_t *tc = corpus[i];
+        if (tc->result_flags & RESULT_OBSERVED) continue;
+        if (pwrite(pending_fd, tc, sizeof(*tc), 0) != sizeof(*tc) || fsync(pending_fd))
+            return false;
+        result_t r = execute(tc);
+        record_result(tc, &r);
+        if (!save_case(cfg, tc)) return false;
+    }
+    return true;
+}
+
 static uint64_t feedback_key(const result_t *r) {
     uint64_t bits = (uint64_t)r->created | ((uint64_t)r->locked << 1) |
         ((uint64_t)r->lookup << 2) | ((uint64_t)r->port << 3) |
@@ -350,13 +404,34 @@ int main(int argc, char **argv) {
             generate(&tc);
             if (!valid_case(&tc)) return 1;
         }
+        surface_case_t original = {0}, loaded;
+        original.magic = CASE_MAGIC;
+        original.version = 1;
+        original.width = original.height = 64;
+        original.bytes_per_element = 4;
+        original.result_flags = 3;
+        char test_path[] = "/tmp/odyssey-surface-case-XXXXXX";
+        int test_fd = mkstemp(test_path);
+        if (test_fd < 0) return 1;
+        bool ok = write_all(test_fd, &original, offsetof(surface_case_t, result_flags));
+        close(test_fd);
+        ok = ok && read_case(test_path, &loaded) && loaded.version == CASE_VERSION &&
+            loaded.result_flags == 0;
+        test_fd = open(test_path, O_TRUNC | O_WRONLY);
+        original.version = CASE_VERSION;
+        if (test_fd < 0) ok = false;
+        else { ok = ok && write_all(test_fd, &original, sizeof(original)); close(test_fd); }
+        ok = ok && read_case(test_path, &loaded) && loaded.result_flags == 3;
+        unlink(test_path);
+        if (!ok) return 1;
         puts("surface selftest passed"); return 0;
     }
     if (!strcmp(argv[1], "replay")) {
         surface_case_t tc;
         if (!case_path || !read_case(case_path, &tc)) return 2;
         result_t r = execute(&tc);
-        printf("created=%u locked=%u lookup=%u port=%u value=%u planes=%u alloc=%u lock_return=0x%x\n",
+        printf("saved_flags=0x%x created=%u locked=%u lookup=%u port=%u value=%u planes=%u alloc=%u lock_return=0x%x\n",
+            tc.result_flags,
             r.created, r.locked, r.lookup, r.port, r.value_roundtrip,
             r.plane_count, r.alloc_size, r.lock_result);
         return 0;
@@ -373,11 +448,15 @@ int main(int argc, char **argv) {
     if (!mark) return 1;
     fprintf(mark, "class=IOSurfacePublicAPI\nname=IOSurface\ntype=0\nstarted=%lld\n", (long long)time(NULL));
     fclose(mark);
-    load_corpus(&cfg);
     int pending_fd = open(pending, O_CREAT | O_RDWR, 0600);
     if (pending_fd < 0) return 1;
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    load_corpus(&cfg);
+    if (!upgrade_corpus(&cfg, pending_fd)) {
+        close(pending_fd);
+        return 1;
+    }
     uint64_t started = now_ms(), executions = 0, created = 0, locked = 0, new_cases = 0;
     while (!stop_requested && (!cfg.duration || now_ms() - started < cfg.duration * 1000) &&
         (!cfg.iterations || executions < cfg.iterations)) {
@@ -386,6 +465,7 @@ int main(int argc, char **argv) {
         if (pwrite(pending_fd, &tc, sizeof(tc), 0) != sizeof(tc)) break;
         if (executions % cfg.checkpoint_every == 0 && fsync(pending_fd)) break;
         result_t r = execute(&tc);
+        record_result(&tc, &r);
         created += r.created;
         locked += r.locked;
         uint64_t key = feedback_key(&r);

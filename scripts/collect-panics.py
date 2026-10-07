@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Copy kernel panic reports and the last in-flight inputs into a run directory."""
 
+from __future__ import annotations
+
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -46,17 +48,22 @@ def main() -> None:
     for directory in directories:
         if not directory.is_dir():
             continue
-        for report in sorted(directory.glob("*.panic")):
+        reports = set(directory.glob("*.panic"))
+        reports.update(report for report in directory.glob("*.ips")
+                       if report.name.lower().startswith(("kernel-", "kernel_", "panic-", "panic_")))
+        for report in sorted(reports):
             if report.stat().st_mtime < since:
                 continue
             digest = hashlib.sha256(report.read_bytes()).hexdigest()
-            destination = out_dir / f"{digest[:16]}.panic"
+            destination = out_dir / f"{digest[:16]}{report.suffix}"
             if not destination.exists():
                 shutil.copy2(report, destination)
             copied.append({"source": str(report), "copy": str(destination), "sha256": digest})
 
     pending = []
     for case in sorted(run_dir.glob("pending-*.case")):
+        if case.stat().st_mtime < since:
+            continue
         digest = hashlib.sha256(case.read_bytes()).hexdigest()[:16]
         destination = out_dir / f"{case.stem}-{digest}.case"
         shutil.copy2(case, destination)
@@ -72,7 +79,7 @@ def main() -> None:
 
     manifest = {
         "collected_at_utc": datetime.now(timezone.utc).isoformat(),
-        "validation_status": "unverified_candidate",
+        "validation_status": "unverified_candidate" if copied else "no_panic_report",
         "run": run_info,
         "environment": {
             "machine": platform.machine(), "kernel": platform.release(),
