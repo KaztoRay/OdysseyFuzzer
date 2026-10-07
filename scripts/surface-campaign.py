@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Run several IOSurface fuzzers with separate checkpoints and shared corpus."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", type=Path, default=Path("build/odyssey-surface"))
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--duration", type=int, default=300)
+    parser.add_argument("--workdir", type=Path, default=Path("runs/IOSurface-structured"))
+    parser.add_argument("--checkpoint-every", type=int, default=1)
+    args = parser.parse_args()
+    if not (1 <= args.workers <= 64 and args.duration >= 1 and args.checkpoint_every >= 1):
+        parser.error("invalid range")
+    binary = args.binary.resolve()
+    if not binary.is_file():
+        parser.error(f"binary not found: {binary}")
+    args.workdir.mkdir(parents=True, exist_ok=True)
+    procs = []
+    logs = []
+    seed_base = int.from_bytes(os.urandom(8), "little")
+    started = time.monotonic()
+    try:
+        for worker_id in range(args.workers):
+            log = (args.workdir / f"worker-{worker_id}.log").open("a", encoding="utf-8")
+            logs.append(log)
+            command = [str(binary), "fuzz", "--worker-id", str(worker_id),
+                       "--duration", str(args.duration), "--workdir", str(args.workdir),
+                       "--checkpoint-every", str(args.checkpoint_every),
+                       "--seed", str((seed_base + worker_id) & ((1 << 64) - 1))]
+            procs.append(subprocess.Popen(command, stdout=log, stderr=log))
+        deadline = started + args.duration + 15
+        while any(proc.poll() is None for proc in procs):
+            if time.monotonic() >= deadline:
+                for proc in procs:
+                    if proc.poll() is None:
+                        proc.kill()
+                print("Worker timeout; inspect pending cases and stop this campaign", file=sys.stderr)
+                return 1
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        return 130
+    finally:
+        for log in logs:
+            log.close()
+    for worker_id, proc in enumerate(procs):
+        tail = (args.workdir / f"worker-{worker_id}.log").read_text(errors="replace").splitlines()
+        print(f"worker={worker_id} status={proc.returncode} {tail[-1] if tail else ''}")
+    return 0 if all(proc.returncode == 0 for proc in procs) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

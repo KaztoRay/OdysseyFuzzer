@@ -37,7 +37,7 @@ typedef struct {
 typedef struct {
     char workdir[1024];
     uint64_t seed, duration, iterations;
-    uint32_t checkpoint_every;
+    uint32_t checkpoint_every, worker_id;
 } config_t;
 
 static volatile sig_atomic_t stop_requested;
@@ -269,7 +269,7 @@ static uint64_t now_ms(void) {
 
 static void usage(void) {
     fprintf(stderr, "Usage: odyssey-surface fuzz [--duration SEC] [--iterations N] [--workdir PATH] "
-        "[--checkpoint-every N] [--seed N]\n"
+        "[--checkpoint-every N] [--worker-id N] [--seed N]\n"
         "       odyssey-surface replay --case PATH\n"
         "       odyssey-surface selftest\n");
 }
@@ -286,7 +286,8 @@ static bool number(const char *s, uint64_t *value) {
 
 int main(int argc, char **argv) {
     if (argc < 2) { usage(); return 2; }
-    config_t cfg = {.duration=60, .checkpoint_every=1, .seed=(uint64_t)time(NULL)};
+    config_t cfg = {.duration=60, .checkpoint_every=1,
+        .seed=(uint64_t)time(NULL) ^ (uint64_t)getpid()};
     strcpy(cfg.workdir, "runs/IOSurface-structured");
     const char *case_path = NULL;
     bool duration_set = false, iterations_set = false;
@@ -294,6 +295,7 @@ int main(int argc, char **argv) {
         {"duration", required_argument, 0, 'd'}, {"iterations", required_argument, 0, 'i'},
         {"workdir", required_argument, 0, 'w'}, {"checkpoint-every", required_argument, 0, 'c'},
         {"seed", required_argument, 0, 's'}, {"case", required_argument, 0, 'f'},
+        {"worker-id", required_argument, 0, 'W'},
         {0,0,0,0}
     };
     optind = 2;
@@ -310,6 +312,7 @@ int main(int argc, char **argv) {
         else if (opt == 'i') { cfg.iterations = n; iterations_set = true; }
         else if (opt == 's') cfg.seed = n;
         else if (opt == 'c') { if (n < 1 || n > 1000000) return 2; cfg.checkpoint_every = (uint32_t)n; }
+        else if (opt == 'W') { if (n > 63) return 2; cfg.worker_id = (uint32_t)n; }
         else return 2;
     }
     rng_state = mix(cfg.seed);
@@ -335,7 +338,7 @@ int main(int argc, char **argv) {
     if (!cfg.duration && !cfg.iterations) return 2;
     char corpus_dir[1200], pending[1200], marker[1200];
     snprintf(corpus_dir, sizeof(corpus_dir), "%s/corpus", cfg.workdir);
-    snprintf(pending, sizeof(pending), "%s/pending-surface.case", cfg.workdir);
+    snprintf(pending, sizeof(pending), "%s/pending-surface-%u.case", cfg.workdir, cfg.worker_id);
     snprintf(marker, sizeof(marker), "%s/run-start", cfg.workdir);
     if (!make_dir(corpus_dir)) { perror(corpus_dir); return 1; }
     FILE *mark = fopen(marker, "w");

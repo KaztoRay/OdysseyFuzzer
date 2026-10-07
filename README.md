@@ -43,8 +43,10 @@ IOSurface의 구조화된 API 경로를 시험하려면 다음 명령을 사용�
 
 ```sh
 ./build/odyssey-surface fuzz --duration 3600 --workdir runs/IOSurface-structured
-./build/odyssey-surface replay --case runs/IOSurface-structured/pending-surface.case
+./build/odyssey-surface replay --case runs/IOSurface-structured/pending-surface-0.case
 ```
+
+여러 프로세스로 실행하려면 `python3 scripts/surface-campaign.py --workers 2 --duration 300`을 사용합니다. 워커별 마지막 입력을 별도 파일에 남기고 코퍼스 디렉터리를 공유합니다.
 
 여러 클라이언트를 순회하려면 캠페인 실행기를 사용합니다. 대상마다 별도 코퍼스를 유지하며, `--cycles 0`은 중단할 때까지 반복합니다. 기본 대상 파일은 테스트 Mac에서 관찰한 Apple IOKit 진입점으로 제한합니다.
 
