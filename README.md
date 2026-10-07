@@ -1,0 +1,80 @@
+# OdysseyFuzzer
+
+macOS XNU로 이어지는 IOKit 사용자 클라이언트와 IOSurface API를 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 유효한 표면을 만들고 잠금, 조회, 속성 직렬화, Mach 포트 공유 경로를 시험합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
+
+Apple Security Bounty의 분류 및 제출 증빙과의 관계는 [BOUNTY.md](BOUNTY.md)에 정리했습니다.
+
+## 빌드와 점검
+
+macOS와 Xcode Command Line Tools가 필요합니다.
+
+```sh
+make test
+./build/odyssey-fuzz list --class IOHIDSystem
+./build/odyssey-fuzz scan --class IOHIDSystem --type-max 4
+```
+
+`list`는 일치하는 레지스트리 서비스를 출력합니다. `scan`은 각 서비스에 대해 0부터 지정한 오픈 타입까지 실제로 열 수 있는 조합을 `클래스<TAB>오픈 타입<TAB>레지스트리 이름` 형식으로 출력합니다. 스캔 자체도 사용자 클라이언트를 열기 때문에 테스트 장비에서 실행하세요.
+
+## 퍼징
+
+`scan`에서 얻은 조합으로 시작합니다. 예:
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class IOHIDSystem --name IOHIDSystem --type 1 \
+  --duration 3600 --workers 2 \
+  --selector-max 256 --max-bytes 1024 --max-scalars 8 \
+  --workdir runs/IOHIDSystem-1
+```
+
+기본 실행 시간은 60초, 워커는 1개입니다. `--iterations`로 호출 횟수도 제한할 수 있습니다. 셀렉터와 입력의 상한을 높이면 탐색 범위가 넓어지지만, 유효하지 않은 호출 비율도 늘어납니다. 먼저 짧은 실행에서 새로운 피드백이 나오는 범위를 확인한 뒤 조정하세요.
+
+코퍼스는 `workdir/corpus/*.case`에 저장하고 다음 실행 때 자동으로 읽습니다. 각 사례에는 발견 당시의 반환 코드와 응답 크기도 저장됩니다. 이전 형식의 코퍼스도 읽을 수 있습니다. 각 워커의 직전 입력은 `pending-N.case`에 기록됩니다. 기본값 `--checkpoint-every 1`은 매 호출 전에 디스크 동기화를 수행해 패닉 직전 입력을 보존할 가능성을 높입니다. 처리량이 중요하면 값을 64 또는 256으로 올릴 수 있지만, 패닉으로 전원이 꺼지면 마지막 입력 기록이 유실될 수 있습니다. 저장된 입력은 다음과 같이 한 번 재실행합니다.
+
+```sh
+./build/odyssey-fuzz replay --class IOHIDSystem --type 1 \
+  --case runs/IOHIDSystem-1/pending-0.case
+```
+
+`pending-N.case`는 정상 종료 뒤에도 남으므로, 그 파일만으로 패닉을 입증할 수는 없습니다. 실제 패닉 리포트, 발생 시각, 해당 입력의 반복 재현 결과를 함께 확인해야 합니다.
+
+IOSurface의 구조화된 API 경로를 시험하려면 다음 명령을 사용합니다. 표면 할당량은 입력당 최대 1 MiB로 제한합니다.
+
+```sh
+./build/odyssey-surface fuzz --duration 3600 --workdir runs/IOSurface-structured
+./build/odyssey-surface replay --case runs/IOSurface-structured/pending-surface.case
+```
+
+여러 클라이언트를 순회하려면 캠페인 실행기를 사용합니다. 대상마다 별도 코퍼스를 유지하며, `--cycles 0`은 중단할 때까지 반복합니다. 기본 대상 파일은 테스트 Mac에서 관찰한 Apple IOKit 진입점으로 제한합니다.
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seconds 60 \
+  --workers 2 --cycles 1
+```
+
+`--selector-file`로 개행으로 구분된 셀렉터 번호를 주면 실행의 90%를 해당 번호에 집중하고 나머지는 전체 범위를 탐색합니다. 입력 길이는 흔한 구조체 크기를 우선 사용합니다. `profile --class CLASS --type N --selector-max 64`는 한 서비스의 빈 입력 호출 결과를 기록합니다. 각 호출 직전의 셀렉터를 표준 오류에 남기므로 호출이 멈춰도 마지막 시도를 확인할 수 있습니다. 프로파일 결과의 반환 코드 차이만으로 유효한 보안 취약점이라고 판단하지 않습니다.
+
+## 패닉 리포트 수집
+
+재부팅 뒤 다음 퍼징 실행을 시작하기 전에 대상 Mac에서 실행합니다.
+
+```sh
+python3 scripts/collect-panics.py runs/IOHIDSystem-1
+```
+
+최근 실행 시작 이후 생성된 `.panic` 리포트와 각 워커의 마지막 입력을 `runs/IOHIDSystem-1/panics/`에 복사합니다. 리포트는 SHA-256으로 중복을 식별합니다. 리포트가 다른 형식으로 저장되는 macOS 버전이라면 원본을 별도로 보관하세요.
+
+## 원격 스모크 테스트
+
+이 스크립트는 이 저장소를 테스트 Mac에 복사하고 빌드·자체 검증·서비스 스캔·10초 퍼징을 실행합니다. SSH 암호 인증을 사용하는 경우 첫 접속에서 비밀번호를 입력하면 그 연결을 나머지 단계에서 재사용합니다.
+
+```sh
+./scripts/remote-smoke.sh USER@TEST_MAC IOHIDSystem 1
+```
+
+이 스크립트는 테스트 Mac의 `~/OdysseyFuzzer`를 사용합니다. 비밀번호나 개인키 내용은 채팅에 붙여넣지 마세요.
+
+## 현재 범위
+
+현재 대상은 IOKit 사용자 클라이언트의 동기 메서드 호출과 공개 IOSurface API입니다. 임의의 Mach 메시지, BSD 시스템 콜, 모든 드라이버의 유효 상태 전이, 커널 내부 커버리지 계측은 포함되지 않습니다. 따라서 발견량이나 커버리지를 보장하지 않으며, 피드백 증가가 곧 보안 취약점을 뜻하지도 않습니다. 패닉을 발견하면 재현 입력과 리포트를 보존하고 원인을 따로 분석해야 합니다.

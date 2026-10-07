@@ -1,0 +1,6 @@
+build/
+runs/
+*.dSYM/
+__pycache__/
+.DS_Store
+*.partial.tsv

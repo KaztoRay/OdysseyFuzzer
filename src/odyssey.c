@@ -1,0 +1,678 @@
+#define _DARWIN_C_SOURCE
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/IOReturn.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <inttypes.h>
+#include <stddef.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_SCALARS 16
+#define MAX_BYTES 4096
+#define MAX_CASES 20000
+#define MAX_ACTIVE_SELECTORS 4096
+#define SEEN_SLOTS 131072
+#define CASE_MAGIC 0x4f445946U
+#define CASE_VERSION 2U
+
+typedef struct {
+    uint32_t magic, version, selector, scalar_count, byte_count;
+    uint64_t feedback;
+    uint64_t scalar[MAX_SCALARS];
+    uint8_t bytes[MAX_BYTES];
+    int32_t result_code;
+    uint32_t result_scalars, result_bytes, reserved;
+} testcase_t;
+
+typedef struct {
+    char service[128], registry_name[128], dir[1024], selector_file[1024];
+    uint32_t open_type, selector_max, max_bytes, max_scalars, workers;
+    uint32_t checkpoint_every, type_max;
+    uint64_t duration, iterations, seed;
+} config_t;
+
+typedef struct {
+    config_t cfg;
+    testcase_t *corpus[MAX_CASES];
+    uint64_t seen[SEEN_SLOTS];
+    size_t count;
+    uint32_t active_selectors[MAX_ACTIVE_SELECTORS], active_count;
+    pthread_mutex_t lock;
+    volatile sig_atomic_t stop;
+    uint64_t executions, discoveries, errors;
+    uint64_t successes, unsupported, bad_arguments, other_returns;
+    struct timespec started;
+} state_t;
+
+typedef struct { state_t *state; uint32_t id; uint64_t rng; } worker_t;
+
+static uint64_t mix(uint64_t x) {
+    x ^= x >> 30; x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27; x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static uint64_t rand64(worker_t *w) {
+    w->rng += UINT64_C(0x9e3779b97f4a7c15);
+    return mix(w->rng);
+}
+
+static uint32_t rnd(worker_t *w, uint32_t n) {
+    return n ? (uint32_t)(rand64(w) % n) : 0;
+}
+
+static uint64_t elapsed_ms(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t ns = (int64_t)(now.tv_sec - start->tv_sec) * INT64_C(1000000000) +
+        (int64_t)now.tv_nsec - start->tv_nsec;
+    return ns > 0 ? (uint64_t)(ns / 1000000) : 0;
+}
+
+static void usage(FILE *out) {
+    fprintf(out, "Usage:\n"
+        "  odyssey-fuzz list [--class IOKitClass]\n"
+        "  odyssey-fuzz scan [--class IOKitClass] [--type-max N]\n"
+        "  odyssey-fuzz profile --class IOKitClass [--type N] [--selector-max N]\n"
+        "  odyssey-fuzz fuzz --class IOKitClass [options]\n"
+        "  odyssey-fuzz replay --class IOKitClass --case path [--type N]\n"
+        "  odyssey-fuzz selftest\n\n"
+        "Options: --type N (default 0), --name REGISTRY_NAME, --workdir PATH, --workers N,\n"
+        "  --duration SEC, --iterations N, --selector-max N,\n"
+        "  --max-bytes N, --max-scalars N, --seed N, --selector-file PATH,\n"
+        "  --checkpoint-every N (1=durable, larger=faster), --type-max N\n");
+}
+
+static bool parse_u64(const char *s, uint64_t *out) {
+    if (!s || !*s || *s == '-') return false;
+    errno = 0;
+    char *end;
+    unsigned long long value = strtoull(s, &end, 0);
+    if (errno || *end) return false;
+    *out = (uint64_t)value;
+    return true;
+}
+
+static bool make_dir(const char *path) {
+    char tmp[1150];
+    if (strlen(path) >= sizeof(tmp)) return false;
+    strcpy(tmp, path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) { perror(tmp); return false; }
+        *p = '/';
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) { perror(tmp); return false; }
+    return true;
+}
+
+static bool valid_case(const testcase_t *tc) {
+    return tc->magic == CASE_MAGIC && tc->version == CASE_VERSION &&
+        tc->scalar_count <= MAX_SCALARS && tc->byte_count <= MAX_BYTES;
+}
+
+static bool write_all(int fd, const void *data, size_t len) {
+    const uint8_t *p = data;
+    while (len) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n; len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool read_case(const char *path, testcase_t *tc) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    memset(tc, 0, sizeof(*tc));
+    size_t size = fread(tc, 1, sizeof(*tc), f);
+    bool old = size == offsetof(testcase_t, result_code) && tc->version == 1;
+    bool ok = (size == sizeof(*tc) || old) && fgetc(f) == EOF;
+    if (old) tc->version = CASE_VERSION;
+    ok = ok && valid_case(tc);
+    fclose(f);
+    return ok;
+}
+
+static uint64_t case_hash(const testcase_t *tc) {
+    uint64_t h = mix(tc->selector ^ ((uint64_t)tc->scalar_count << 32) ^ tc->byte_count);
+    for (uint32_t i = 0; i < tc->scalar_count; i++) h = mix(h ^ tc->scalar[i]);
+    for (uint32_t i = 0; i < tc->byte_count; i++) h = mix(h ^ tc->bytes[i]);
+    return h;
+}
+
+static bool save_case(state_t *s, const testcase_t *tc) {
+    char path[1280], tmp[1280];
+    uint64_t h = case_hash(tc);
+    int n = snprintf(path, sizeof(path), "%s/corpus/%016" PRIx64 ".case", s->cfg.dir, h);
+    int m = snprintf(tmp, sizeof(tmp), "%s/corpus/.%016" PRIx64 ".%d.tmp", s->cfg.dir, h, getpid());
+    if (n < 0 || m < 0 || (size_t)n >= sizeof(path) || (size_t)m >= sizeof(tmp)) return false;
+    int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return false;
+    bool ok = write_all(fd, tc, sizeof(*tc)) && fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (ok) ok = rename(tmp, path) == 0;
+    if (!ok) unlink(tmp);
+    return ok;
+}
+
+static bool mark_seen(state_t *s, uint64_t key) {
+    if (!key) key = 1;
+    size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
+    for (size_t i = 0; i < SEEN_SLOTS; i++) {
+        if (s->seen[slot] == key) return false;
+        if (!s->seen[slot]) { s->seen[slot] = key; return true; }
+        slot = (slot + 1) & (SEEN_SLOTS - 1);
+    }
+    return false;
+}
+
+static bool append_case(state_t *s, const testcase_t *tc) {
+    if (s->count >= MAX_CASES) return false;
+    testcase_t *copy = malloc(sizeof(*copy));
+    if (!copy) return false;
+    *copy = *tc;
+    s->corpus[s->count++] = copy;
+    return true;
+}
+
+static void load_corpus(state_t *s) {
+    char pattern[1280];
+    snprintf(pattern, sizeof(pattern), "%s/corpus", s->cfg.dir);
+    DIR *dir = opendir(pattern);
+    if (!dir) return;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) && s->count < MAX_CASES) {
+        size_t len = strlen(ent->d_name);
+        if (len < 6 || strcmp(ent->d_name + len - 5, ".case")) continue;
+        char path[1400];
+        snprintf(path, sizeof(path), "%s/%s", pattern, ent->d_name);
+        testcase_t tc;
+        if (!read_case(path, &tc)) continue;
+        if (append_case(s, &tc) && tc.feedback) mark_seen(s, tc.feedback);
+    }
+    closedir(dir);
+}
+
+static bool load_selectors(state_t *s) {
+    if (!s->cfg.selector_file[0]) return true;
+    FILE *f = fopen(s->cfg.selector_file, "r");
+    if (!f) { perror(s->cfg.selector_file); return false; }
+    char line[128];
+    while (fgets(line, sizeof(line), f) && s->active_count < MAX_ACTIVE_SELECTORS) {
+        char *end;
+        errno = 0;
+        unsigned long value = strtoul(line, &end, 0);
+        if (errno || value >= s->cfg.selector_max ||
+            (end == line) || (*end != '\n' && *end != 0)) continue;
+        bool duplicate = false;
+        for (uint32_t i = 0; i < s->active_count; i++)
+            if (s->active_selectors[i] == value) duplicate = true;
+        if (!duplicate) s->active_selectors[s->active_count++] = (uint32_t)value;
+    }
+    fclose(f);
+    if (!s->active_count) {
+        fprintf(stderr, "No valid selectors in %s\n", s->cfg.selector_file);
+        return false;
+    }
+    return true;
+}
+
+static io_service_t find_service(const char *class_name, const char *registry_name) {
+    CFMutableDictionaryRef matching = IOServiceMatching(class_name);
+    if (!matching) return IO_OBJECT_NULL;
+    io_iterator_t it = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &it);
+    if (kr != KERN_SUCCESS) return IO_OBJECT_NULL;
+    io_service_t service, selected = IO_OBJECT_NULL;
+    while ((service = IOIteratorNext(it))) {
+        if (!registry_name || !*registry_name) { selected = service; break; }
+        io_name_t name;
+        if (IORegistryEntryGetName(service, name) == KERN_SUCCESS &&
+            strcmp(name, registry_name) == 0) { selected = service; break; }
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(it);
+    return selected;
+}
+
+static void list_services(const char *class_name) {
+    CFMutableDictionaryRef matching = IOServiceMatching(class_name ? class_name : "IOService");
+    if (!matching) { fprintf(stderr, "Cannot create matching query\n"); return; }
+    io_iterator_t it = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &it);
+    if (kr != KERN_SUCCESS) { fprintf(stderr, "Service query failed: 0x%x\n", kr); return; }
+    io_service_t service;
+    unsigned total = 0;
+    while ((service = IOIteratorNext(it))) {
+        io_name_t name, cls;
+        if (IORegistryEntryGetName(service, name) == KERN_SUCCESS &&
+            IOObjectGetClass(service, cls) == KERN_SUCCESS)
+            printf("%s\t%s\n", cls, name);
+        total++;
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(it);
+    fprintf(stderr, "%u services\n", total);
+}
+
+static void scan_services(const char *class_name, uint32_t type_max) {
+    CFMutableDictionaryRef matching = IOServiceMatching(class_name ? class_name : "IOService");
+    if (!matching) return;
+    io_iterator_t it = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &it);
+    if (kr != KERN_SUCCESS) { fprintf(stderr, "Service query failed: 0x%x\n", kr); return; }
+    io_service_t service;
+    unsigned checked = 0, opened = 0;
+    while ((service = IOIteratorNext(it))) {
+        io_name_t cls, name;
+        if (IOObjectGetClass(service, cls) == KERN_SUCCESS &&
+            IORegistryEntryGetName(service, name) == KERN_SUCCESS) {
+            for (uint32_t type = 0; type <= type_max; type++) {
+                io_connect_t connection = IO_OBJECT_NULL;
+                if (IOServiceOpen(service, mach_task_self(), type, &connection) == KERN_SUCCESS) {
+                    printf("%s\t%u\t%s\n", cls, type, name);
+                    fflush(stdout);
+                    IOServiceClose(connection);
+                    opened++;
+                }
+            }
+        }
+        checked++;
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(it);
+    fprintf(stderr, "checked=%u openable=%u\n", checked, opened);
+}
+
+static int profile_service(const config_t *cfg) {
+    io_service_t service = find_service(cfg->service, cfg->registry_name);
+    if (!service) { fprintf(stderr, "Class not found: %s\n", cfg->service); return 1; }
+    io_connect_t connection = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), cfg->open_type, &connection);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS) { fprintf(stderr, "IOServiceOpen: 0x%x\n", kr); return 1; }
+    uint32_t hits = 0;
+    for (uint32_t selector = 0; selector < cfg->selector_max; selector++) {
+        uint64_t output_scalars[MAX_SCALARS] = {0};
+        uint8_t output_bytes[MAX_BYTES] = {0};
+        uint32_t scalar_count = MAX_SCALARS;
+        size_t byte_count = MAX_BYTES;
+        fprintf(stderr, "before class=%s type=%u selector=%u\n",
+            cfg->service, cfg->open_type, selector);
+        fflush(stderr);
+        kr = IOConnectCallMethod(connection, selector, NULL, 0, NULL, 0,
+            output_scalars, &scalar_count, output_bytes, &byte_count);
+        if (kr != kIOReturnUnsupported) {
+            printf("%u\t0x%x\t%u\t%zu\n", selector, kr, scalar_count, byte_count);
+            fflush(stdout);
+            hits++;
+        }
+    }
+    IOServiceClose(connection);
+    fprintf(stderr, "calls=%u non_unsupported=%u\n", cfg->selector_max, hits);
+    return 0;
+}
+
+static const uint64_t boundaries[] = {
+    0, 1, 2, 3, 7, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256,
+    0xffff, 0x10000, 0xffffffff, UINT64_MAX, UINT64_MAX - 1
+};
+
+static uint32_t choose_selector(worker_t *w) {
+    state_t *s = w->state;
+    if (s->active_count && rnd(w, 10) != 0)
+        return s->active_selectors[rnd(w, s->active_count)];
+    return rnd(w, s->cfg.selector_max);
+}
+
+static uint32_t choose_byte_count(worker_t *w) {
+    static const uint32_t sizes[] = {
+        0, 1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096
+    };
+    uint32_t max = w->state->cfg.max_bytes;
+    if (rnd(w, 5) == 0) return rnd(w, max + 1);
+    uint32_t n = 0;
+    while (n < sizeof(sizes) / sizeof(sizes[0]) && sizes[n] <= max) n++;
+    return sizes[rnd(w, n)];
+}
+
+static void mutate(worker_t *w, testcase_t *tc) {
+    state_t *s = w->state;
+    pthread_mutex_lock(&s->lock);
+    if (s->count && rnd(w, 10) < 8) {
+        *tc = *s->corpus[rnd(w, (uint32_t)s->count)];
+    } else {
+        memset(tc, 0, sizeof(*tc));
+        tc->magic = CASE_MAGIC; tc->version = CASE_VERSION;
+        tc->selector = choose_selector(w);
+        tc->scalar_count = rnd(w, s->cfg.max_scalars + 1);
+        tc->byte_count = choose_byte_count(w);
+        for (uint32_t i = 0; i < tc->scalar_count; i++)
+            tc->scalar[i] = boundaries[rnd(w, sizeof(boundaries) / sizeof(boundaries[0]))];
+    }
+    pthread_mutex_unlock(&s->lock);
+    if (s->active_count && rnd(w, 5) != 0) tc->selector = choose_selector(w);
+    tc->feedback = 0;
+    tc->result_code = 0;
+    tc->result_scalars = 0;
+    tc->result_bytes = 0;
+    unsigned changes = 1 + rnd(w, 5);
+    for (unsigned c = 0; c < changes; c++) {
+        switch (rnd(w, 10)) {
+        case 0: tc->selector = choose_selector(w); break;
+        case 1: tc->scalar_count = rnd(w, s->cfg.max_scalars + 1); break;
+        case 2: tc->byte_count = choose_byte_count(w); break;
+        case 3:
+            if (tc->scalar_count) tc->scalar[rnd(w, tc->scalar_count)] =
+                boundaries[rnd(w, sizeof(boundaries) / sizeof(boundaries[0]))];
+            break;
+        case 4: if (tc->scalar_count) tc->scalar[rnd(w, tc->scalar_count)] = rand64(w); break;
+        case 5:
+            if (tc->scalar_count) tc->scalar[rnd(w, tc->scalar_count)] +=
+                rnd(w, 2) ? 1 : UINT64_MAX;
+            break;
+        case 6:
+            if (tc->byte_count) tc->bytes[rnd(w, tc->byte_count)] ^=
+                (uint8_t)(1U << rnd(w, 8));
+            break;
+        case 7: if (tc->byte_count) {
+            uint32_t at = rnd(w, tc->byte_count);
+            uint32_t len = 1 + rnd(w, 32);
+            if (len > tc->byte_count - at) len = tc->byte_count - at;
+            memset(tc->bytes + at, rnd(w, 2) ? 0xff : 0, len);
+        } break;
+        case 8: if (tc->byte_count) {
+            uint32_t at = rnd(w, tc->byte_count);
+            tc->bytes[at] = (uint8_t)rand64(w);
+        } break;
+        case 9: if (tc->byte_count >= 8) {
+            uint32_t at = rnd(w, tc->byte_count - 7);
+            at &= ~7U;
+            uint64_t value = boundaries[rnd(w, sizeof(boundaries) / sizeof(boundaries[0]))];
+            memcpy(tc->bytes + at, &value, sizeof(value));
+        } break;
+        }
+    }
+}
+
+static uint64_t feedback_key(const testcase_t *tc, kern_return_t kr,
+                             uint32_t out_scalars, size_t out_bytes) {
+    // Unsupported selectors share one bucket; reachable methods keep selector context.
+    uint32_t selector = kr == kIOReturnUnsupported ? 0 : tc->selector;
+    uint64_t key = ((uint64_t)selector << 32) ^ (uint32_t)kr;
+    key = mix(key ^ ((uint64_t)out_scalars << 32) ^ out_bytes);
+    return key ? key : 1;
+}
+
+static kern_return_t execute(io_connect_t connection, const testcase_t *tc,
+                             uint32_t *out_scalar_count, size_t *out_byte_count) {
+    uint64_t out_scalars[MAX_SCALARS] = {0};
+    uint8_t out_bytes[MAX_BYTES] = {0};
+    *out_scalar_count = MAX_SCALARS;
+    *out_byte_count = MAX_BYTES;
+    return IOConnectCallMethod(connection, tc->selector, tc->scalar,
+        tc->scalar_count, tc->bytes, tc->byte_count,
+        out_scalars, out_scalar_count, out_bytes, out_byte_count);
+}
+
+static bool checkpoint(worker_t *w, int fd, const testcase_t *tc, bool sync) {
+    if (pwrite(fd, tc, sizeof(*tc), 0) != sizeof(*tc)) return false;
+    if (sync && fsync(fd) != 0) return false;
+    (void)w;
+    return true;
+}
+
+static void *worker_main(void *arg) {
+    worker_t *w = arg;
+    state_t *s = w->state;
+    io_service_t service = find_service(s->cfg.service, s->cfg.registry_name);
+    if (!service) { fprintf(stderr, "worker %u: class not found\n", w->id); __sync_fetch_and_add(&s->errors, 1); return NULL; }
+    io_connect_t connection = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), s->cfg.open_type, &connection);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "worker %u: IOServiceOpen returned 0x%x\n", w->id, kr);
+        __sync_fetch_and_add(&s->errors, 1);
+        return NULL;
+    }
+    char path[1280];
+    snprintf(path, sizeof(path), "%s/pending-%u.case", s->cfg.dir, w->id);
+    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) { perror(path); IOServiceClose(connection); __sync_fetch_and_add(&s->errors, 1); return NULL; }
+    uint64_t local = 0;
+    while (!s->stop) {
+        if (s->cfg.duration && elapsed_ms(&s->started) >= s->cfg.duration * 1000) break;
+        if (s->cfg.iterations && __atomic_load_n(&s->executions, __ATOMIC_RELAXED) >= s->cfg.iterations) break;
+        testcase_t tc;
+        mutate(w, &tc);
+        bool sync = s->cfg.checkpoint_every == 1 ||
+            (local % s->cfg.checkpoint_every == 0);
+        if (!checkpoint(w, fd, &tc, sync)) {
+            fprintf(stderr, "worker %u: checkpoint failed\n", w->id);
+            __sync_fetch_and_add(&s->errors, 1); break;
+        }
+        uint32_t out_scalars;
+        size_t out_bytes;
+        kr = execute(connection, &tc, &out_scalars, &out_bytes);
+        if (kr == KERN_SUCCESS) __sync_fetch_and_add(&s->successes, 1);
+        else if (kr == kIOReturnUnsupported) __sync_fetch_and_add(&s->unsupported, 1);
+        else if (kr == kIOReturnBadArgument) __sync_fetch_and_add(&s->bad_arguments, 1);
+        else __sync_fetch_and_add(&s->other_returns, 1);
+        tc.result_code = (int32_t)kr;
+        tc.result_scalars = out_scalars;
+        tc.result_bytes = (uint32_t)out_bytes;
+        uint64_t key = feedback_key(&tc, kr, out_scalars, out_bytes);
+        pthread_mutex_lock(&s->lock);
+        if (mark_seen(s, key)) {
+            tc.feedback = key;
+            if (append_case(s, &tc)) {
+                if (!save_case(s, &tc)) fprintf(stderr, "worker %u: could not save corpus case\n", w->id);
+                s->discoveries++;
+            }
+        }
+        pthread_mutex_unlock(&s->lock);
+        __sync_fetch_and_add(&s->executions, 1);
+        local++;
+    }
+    fsync(fd); close(fd);
+    IOServiceClose(connection);
+    return NULL;
+}
+
+static void print_stats(state_t *s) {
+    uint64_t ms = elapsed_ms(&s->started);
+    uint64_t execs = __atomic_load_n(&s->executions, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&s->lock);
+    size_t count = s->count;
+    uint64_t discoveries = s->discoveries;
+    pthread_mutex_unlock(&s->lock);
+    fprintf(stderr, "executions=%" PRIu64 " rate=%.1f/s corpus=%zu new=%" PRIu64
+        " success=%" PRIu64 " unsupported=%" PRIu64 " bad_argument=%" PRIu64
+        " other=%" PRIu64 " errors=%" PRIu64 "\n",
+        execs, ms ? (double)execs * 1000 / ms : 0, count, discoveries,
+        s->successes, s->unsupported, s->bad_arguments, s->other_returns, s->errors);
+}
+
+static int fuzz(config_t cfg) {
+    if (!make_dir(cfg.dir)) return 1;
+    char corpus_dir[1150];
+    snprintf(corpus_dir, sizeof(corpus_dir), "%s/corpus", cfg.dir);
+    if (!make_dir(corpus_dir)) return 1;
+    char marker[1150];
+    snprintf(marker, sizeof(marker), "%s/run-start", cfg.dir);
+    int marker_fd = open(marker, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (marker_fd < 0) { perror(marker); return 1; }
+    dprintf(marker_fd, "class=%s\nname=%s\ntype=%u\nstarted=%lld\n",
+        cfg.service, cfg.registry_name, cfg.open_type, (long long)time(NULL));
+    fsync(marker_fd);
+    close(marker_fd);
+    state_t *s = calloc(1, sizeof(*s));
+    if (!s) return 1;
+    s->cfg = cfg;
+    pthread_mutex_init(&s->lock, NULL);
+    if (!load_selectors(s)) { free(s); return 1; }
+    load_corpus(s);
+    fprintf(stderr, "Loaded %zu corpus cases; class=%s type=%u workers=%u active_selectors=%u\n",
+        s->count, cfg.service, cfg.open_type, cfg.workers, s->active_count);
+    clock_gettime(CLOCK_MONOTONIC, &s->started);
+    pthread_t *threads = calloc(cfg.workers, sizeof(*threads));
+    worker_t *workers = calloc(cfg.workers, sizeof(*workers));
+    if (!threads || !workers) { free(threads); free(workers); free(s); return 1; }
+    for (uint32_t i = 0; i < cfg.workers; i++) {
+        workers[i] = (worker_t){.state=s, .id=i, .rng=mix(cfg.seed + i)};
+        if (pthread_create(&threads[i], NULL, worker_main, &workers[i])) {
+            s->stop = 1; cfg.workers = i; break;
+        }
+    }
+    for (uint32_t i = 0; i < cfg.workers; i++) pthread_join(threads[i], NULL);
+    print_stats(s);
+    int result = s->errors ? 1 : 0;
+    for (size_t i = 0; i < s->count; i++) free(s->corpus[i]);
+    pthread_mutex_destroy(&s->lock);
+    free(threads); free(workers); free(s);
+    return result;
+}
+
+static int replay(const config_t *cfg, const char *path) {
+    testcase_t tc;
+    if (!read_case(path, &tc)) { fprintf(stderr, "Invalid case: %s\n", path); return 1; }
+    io_service_t service = find_service(cfg->service, cfg->registry_name);
+    if (!service) { fprintf(stderr, "Class not found: %s\n", cfg->service); return 1; }
+    io_connect_t connection = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), cfg->open_type, &connection);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS) { fprintf(stderr, "IOServiceOpen: 0x%x\n", kr); return 1; }
+    uint32_t out_scalars;
+    size_t out_bytes;
+    kr = execute(connection, &tc, &out_scalars, &out_bytes);
+    IOServiceClose(connection);
+    printf("selector=%u scalars=%u bytes=%u saved_return=0x%x return=0x%x output_scalars=%u output_bytes=%zu\n",
+        tc.selector, tc.scalar_count, tc.byte_count, (uint32_t)tc.result_code,
+        kr, out_scalars, out_bytes);
+    return 0;
+}
+
+static int selftest(void) {
+    state_t *s = calloc(1, sizeof(*s));
+    if (!s) return 1;
+    s->cfg.selector_max = 256; s->cfg.max_bytes = MAX_BYTES; s->cfg.max_scalars = MAX_SCALARS;
+    pthread_mutex_init(&s->lock, NULL);
+    worker_t w = {.state=s, .rng=1234};
+    for (int i = 0; i < 10000; i++) {
+        testcase_t tc;
+        mutate(&w, &tc);
+        if (!valid_case(&tc) || tc.selector >= s->cfg.selector_max ||
+            tc.scalar_count > s->cfg.max_scalars || tc.byte_count > s->cfg.max_bytes) return 1;
+        if (i % 100 == 0) append_case(s, &tc);
+    }
+    uint64_t k = feedback_key(s->corpus[0], KERN_SUCCESS, 0, 0);
+    if (!mark_seen(s, k) || mark_seen(s, k)) return 1;
+    char temp[] = "/tmp/odyssey-selftest.XXXXXX";
+    if (!mkdtemp(temp)) return 1;
+    snprintf(s->cfg.dir, sizeof(s->cfg.dir), "%s", temp);
+    char corpus_dir[1150], path[1280];
+    snprintf(corpus_dir, sizeof(corpus_dir), "%s/corpus", temp);
+    if (!make_dir(corpus_dir)) return 1;
+    testcase_t sample = *s->corpus[0];
+    sample.feedback = k;
+    if (!save_case(s, &sample)) return 1;
+    snprintf(path, sizeof(path), "%s/%016" PRIx64 ".case", corpus_dir, case_hash(&sample));
+    testcase_t loaded;
+    if (!read_case(path, &loaded) || loaded.feedback != k ||
+        case_hash(&loaded) != case_hash(&sample)) return 1;
+    FILE *legacy = fopen(path, "wb");
+    if (!legacy) return 1;
+    sample.version = 1;
+    if (fwrite(&sample, 1, offsetof(testcase_t, result_code), legacy) !=
+        offsetof(testcase_t, result_code)) return 1;
+    fclose(legacy);
+    if (!read_case(path, &loaded) || loaded.version != CASE_VERSION) return 1;
+    unlink(path);
+    rmdir(corpus_dir);
+    rmdir(temp);
+    for (size_t i = 0; i < s->count; i++) free(s->corpus[i]);
+    pthread_mutex_destroy(&s->lock); free(s);
+    puts("selftest passed");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { usage(stderr); return 2; }
+    if (!strcmp(argv[1], "selftest")) return selftest();
+    if (strcmp(argv[1], "fuzz") && strcmp(argv[1], "replay") &&
+        strcmp(argv[1], "list") && strcmp(argv[1], "scan") &&
+        strcmp(argv[1], "profile")) {
+        usage(stderr); return 2;
+    }
+    config_t cfg = {.open_type=0, .selector_max=256, .max_bytes=1024,
+        .max_scalars=8, .workers=1, .checkpoint_every=1, .duration=60,
+        .seed=(uint64_t)time(NULL)};
+    cfg.type_max = 4;
+    bool duration_set = false, iterations_set = false;
+    const char *case_path = NULL;
+    static struct option opts[] = {
+        {"class", required_argument, 0, 'c'}, {"name", required_argument, 0, 'n'},
+        {"type", required_argument, 0, 't'},
+        {"workdir", required_argument, 0, 'd'}, {"workers", required_argument, 0, 'w'},
+        {"duration", required_argument, 0, 'D'}, {"iterations", required_argument, 0, 'i'},
+        {"selector-max", required_argument, 0, 'S'}, {"max-bytes", required_argument, 0, 'B'},
+        {"max-scalars", required_argument, 0, 'N'}, {"seed", required_argument, 0, 's'},
+        {"checkpoint-every", required_argument, 0, 'C'}, {"case", required_argument, 0, 'f'},
+        {"type-max", required_argument, 0, 'T'},
+        {"selector-file", required_argument, 0, 'F'},
+        {"help", no_argument, 0, 'h'}, {0,0,0,0}
+    };
+    optind = 2;
+    int opt;
+    while ((opt = getopt_long(argc, argv, "", opts, NULL)) != -1) {
+        uint64_t num;
+        if (opt == 'h') { usage(stdout); return 0; }
+        if (opt == 'c') { if (strlen(optarg) >= sizeof(cfg.service)) return 2; strcpy(cfg.service, optarg); continue; }
+        if (opt == 'n') { if (strlen(optarg) >= sizeof(cfg.registry_name)) return 2; strcpy(cfg.registry_name, optarg); continue; }
+        if (opt == 'd') { if (strlen(optarg) >= sizeof(cfg.dir)) return 2; strcpy(cfg.dir, optarg); continue; }
+        if (opt == 'f') { case_path = optarg; continue; }
+        if (opt == 'F') { if (strlen(optarg) >= sizeof(cfg.selector_file)) return 2; strcpy(cfg.selector_file, optarg); continue; }
+        if (!parse_u64(optarg, &num)) { fprintf(stderr, "Invalid number: %s\n", optarg); return 2; }
+        switch (opt) {
+        case 't': if (num > UINT32_MAX) return 2; cfg.open_type = (uint32_t)num; break;
+        case 'w': if (num < 1 || num > 64) return 2; cfg.workers = (uint32_t)num; break;
+        case 'D': cfg.duration = num; duration_set = true; break;
+        case 'i': cfg.iterations = num; iterations_set = true; break;
+        case 'S': if (num < 1 || num > 65536) return 2; cfg.selector_max = (uint32_t)num; break;
+        case 'B': if (num > MAX_BYTES) return 2; cfg.max_bytes = (uint32_t)num; break;
+        case 'N': if (num > MAX_SCALARS) return 2; cfg.max_scalars = (uint32_t)num; break;
+        case 's': cfg.seed = num; break;
+        case 'C': if (num < 1 || num > 1000000) return 2; cfg.checkpoint_every = (uint32_t)num; break;
+        case 'T': if (num > 255) return 2; cfg.type_max = (uint32_t)num; break;
+        default: usage(stderr); return 2;
+        }
+    }
+    if (!strcmp(argv[1], "list")) { list_services(cfg.service[0] ? cfg.service : NULL); return 0; }
+    if (!strcmp(argv[1], "scan")) { scan_services(cfg.service[0] ? cfg.service : NULL, cfg.type_max); return 0; }
+    if (!cfg.service[0]) { fprintf(stderr, "--class is required\n"); return 2; }
+    if (!strcmp(argv[1], "profile")) return profile_service(&cfg);
+    if (!cfg.dir[0]) snprintf(cfg.dir, sizeof(cfg.dir), "runs/%s-%u", cfg.service, cfg.open_type);
+    if (!strcmp(argv[1], "replay")) {
+        if (!case_path) { fprintf(stderr, "--case is required\n"); return 2; }
+        return replay(&cfg, case_path);
+    }
+    if (iterations_set && !duration_set) cfg.duration = 0;
+    if (!cfg.duration && !cfg.iterations) { fprintf(stderr, "Set --duration or --iterations\n"); return 2; }
+    return fuzz(cfg);
+}

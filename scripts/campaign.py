@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Rotate through openable IOKit clients and reuse each target's saved corpus."""
+
+import argparse
+import hashlib
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run_dir(root: Path, cls: str, kind: int, name: str) -> Path:
+    label = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{cls}-{kind}-{name}")[:80]
+    digest = hashlib.sha256(f"{cls}\0{kind}\0{name}".encode()).hexdigest()[:10]
+    return root / f"{label}-{digest}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", type=Path, default=Path("build/odyssey-fuzz"))
+    parser.add_argument("--class", dest="class_name")
+    parser.add_argument("--targets", type=Path, help="TSV: class, open type, registry name, optional selector file")
+    parser.add_argument("--all", action="store_true", help="scan every IOKit service")
+    parser.add_argument("--type-max", type=int, default=4)
+    parser.add_argument("--per-target-seconds", type=int, default=60)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--cycles", type=int, default=1, help="0 repeats until interrupted")
+    parser.add_argument("--root", type=Path, default=Path("runs/campaign"))
+    parser.add_argument("--checkpoint-every", type=int, default=1)
+    args = parser.parse_args()
+    if not (args.targets or args.class_name or args.all):
+        parser.error("select --targets, --class, or --all")
+    if (args.type_max < 0 or args.type_max > 255 or args.per_target_seconds < 1 or
+            args.workers < 1 or args.workers > 64 or args.cycles < 0 or
+            args.checkpoint_every < 1):
+        parser.error("invalid range")
+
+    binary = args.binary.resolve()
+    if not binary.is_file():
+        parser.error(f"binary not found: {binary}")
+    targets = {}
+    if args.targets:
+        base = args.targets.resolve().parent
+        for line in args.targets.read_text(encoding="utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) not in (3, 4) or not fields[1].isdecimal():
+                parser.error(f"invalid target line: {line}")
+            cls, kind, name = fields[:3]
+            selector_file = (base / fields[3]).resolve() if len(fields) == 4 and fields[3] else None
+            if selector_file and not selector_file.is_file():
+                parser.error(f"selector file not found: {selector_file}")
+            targets[(cls, int(kind), name)] = selector_file
+        scan_summary = "from target file"
+    else:
+        command = [str(binary), "scan", "--type-max", str(args.type_max)]
+        if args.class_name:
+            command.extend(["--class", args.class_name])
+        scan = subprocess.run(command, capture_output=True, text=True, check=False)
+        if scan.returncode:
+            print(scan.stderr, file=sys.stderr)
+            return scan.returncode
+        for line in scan.stdout.splitlines():
+            fields = line.split("\t", 2)
+            if len(fields) != 3:
+                continue
+            cls, kind, name = fields
+            if kind.isdecimal():
+                targets[(cls, int(kind), name)] = None
+        scan_summary = scan.stderr.strip()
+    if not targets:
+        print("No openable targets found", file=sys.stderr)
+        return 1
+
+    args.root.mkdir(parents=True, exist_ok=True)
+    print(f"targets={len(targets)} {scan_summary}", flush=True)
+    cycle = 0
+    try:
+        while args.cycles == 0 or cycle < args.cycles:
+            cycle += 1
+            for cls, kind, name in sorted(targets):
+                directory = run_dir(args.root, cls, kind, name)
+                directory.mkdir(parents=True, exist_ok=True)
+                command = [str(binary), "fuzz", "--class", cls, "--name", name,
+                           "--type", str(kind), "--duration", str(args.per_target_seconds),
+                           "--workers", str(args.workers), "--checkpoint-every",
+                           str(args.checkpoint_every), "--workdir", str(directory)]
+                selector_file = targets[(cls, kind, name)]
+                if selector_file:
+                    command.extend(["--selector-file", str(selector_file)])
+                print(f"cycle={cycle} target={cls}/{kind}/{name} run={directory}", flush=True)
+                with (directory / "campaign.log").open("a", encoding="utf-8") as log:
+                    proc = subprocess.Popen(command, stdout=log, stderr=log)
+                    try:
+                        status = proc.wait(timeout=args.per_target_seconds + 15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        log.write("TIMEOUT: process did not finish; inspect pending cases and stop campaign\n")
+                        print(f"Timed out at {directory}; stopped to preserve evidence", file=sys.stderr)
+                        return 1
+                if status:
+                    print(f"target failed with status {status}: {directory}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("Stopped", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
