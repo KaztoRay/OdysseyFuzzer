@@ -31,7 +31,7 @@ typedef struct {
 
 typedef struct {
     bool created, locked, lookup, port, value_roundtrip;
-    uint32_t alloc_size, lock_result;
+    uint32_t alloc_size, lock_result, plane_count;
 } result_t;
 
 typedef struct {
@@ -170,6 +170,7 @@ static void generate(surface_case_t *tc) {
         tc->bytes_per_element = elems[rnd(sizeof(elems) / sizeof(elems[0]))];
         tc->pixel_format = pixels[rnd(sizeof(pixels) / sizeof(pixels[0]))];
         tc->operation_mask = 3 + rnd(4);
+        if (rnd(3) == 0) tc->operation_mask |= 8;
         tc->data_len = rnd(33);
     }
     switch (rnd(12)) {
@@ -205,6 +206,25 @@ static result_t execute(const surface_case_t *tc) {
     set_number(props, kIOSurfaceHeight, tc->height);
     set_number(props, kIOSurfaceBytesPerElement, tc->bytes_per_element);
     set_number(props, kIOSurfacePixelFormat, tc->pixel_format);
+    if (tc->operation_mask & 8) {
+        CFMutableArrayRef planes = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+        if (planes) {
+            for (uint32_t i = 0; i < 2; i++) {
+                CFMutableDictionaryRef plane = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                if (!plane) continue;
+                set_number(plane, kIOSurfacePlaneWidth, i ? (tc->width + 1) / 2 : tc->width);
+                set_number(plane, kIOSurfacePlaneHeight, i ? (tc->height + 1) / 2 : tc->height);
+                set_number(plane, kIOSurfacePlaneBytesPerElement, i ? 2 : 1);
+                if (i && (tc->optional_mask & 4))
+                    set_number(plane, kIOSurfacePlaneOffset, tc->offset);
+                CFArrayAppendValue(planes, plane);
+                CFRelease(plane);
+            }
+            CFDictionarySetValue(props, kIOSurfacePlaneInfo, planes);
+            CFRelease(planes);
+        }
+    }
     if (tc->optional_mask & 1) set_number(props, kIOSurfaceBytesPerRow, tc->bytes_per_row);
     if (tc->optional_mask & 2) set_number(props, kIOSurfaceAllocSize, tc->alloc_size);
     if (tc->optional_mask & 4) set_number(props, kIOSurfaceOffset, tc->offset);
@@ -213,12 +233,19 @@ static result_t execute(const surface_case_t *tc) {
     if (!surface) return out;
     out.created = true;
     out.alloc_size = (uint32_t)IOSurfaceGetAllocSize(surface);
+    out.plane_count = (uint32_t)IOSurfaceGetPlaneCount(surface);
     uint32_t seed = 0;
     out.lock_result = IOSurfaceLock(surface, 0, &seed);
     if (out.lock_result == KERN_SUCCESS) {
         out.locked = true;
         void *base = IOSurfaceGetBaseAddress(surface);
         if (base && out.alloc_size) ((volatile uint8_t *)base)[0] ^= (uint8_t)tc->width;
+        for (uint32_t i = 0; i < out.plane_count && i < 2; i++) {
+            void *plane_base = IOSurfaceGetBaseAddressOfPlane(surface, i);
+            if (plane_base && IOSurfaceGetBytesPerRowOfPlane(surface, i) &&
+                IOSurfaceGetHeightOfPlane(surface, i))
+                ((volatile uint8_t *)plane_base)[0] ^= (uint8_t)(tc->height + i);
+        }
         IOSurfaceUnlock(surface, 0, &seed);
     }
     if (tc->operation_mask & 1) {
@@ -253,7 +280,8 @@ static uint64_t feedback_key(const result_t *r) {
         ((uint64_t)r->value_roundtrip << 4);
     uint32_t bucket = 0, size = r->alloc_size;
     while (size >>= 1) bucket++;
-    return mix(bits ^ ((uint64_t)bucket << 8) ^ ((uint64_t)r->lock_result << 32));
+    return mix(bits ^ ((uint64_t)bucket << 8) ^
+        ((uint64_t)(r->plane_count & 7) << 16) ^ ((uint64_t)r->lock_result << 32));
 }
 
 static bool known_feedback(uint64_t key) {
@@ -328,9 +356,9 @@ int main(int argc, char **argv) {
         surface_case_t tc;
         if (!case_path || !read_case(case_path, &tc)) return 2;
         result_t r = execute(&tc);
-        printf("created=%u locked=%u lookup=%u port=%u value=%u alloc=%u lock_return=0x%x\n",
+        printf("created=%u locked=%u lookup=%u port=%u value=%u planes=%u alloc=%u lock_return=0x%x\n",
             r.created, r.locked, r.lookup, r.port, r.value_roundtrip,
-            r.alloc_size, r.lock_result);
+            r.plane_count, r.alloc_size, r.lock_result);
         return 0;
     }
     if (strcmp(argv[1], "fuzz")) { usage(); return 2; }
