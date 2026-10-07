@@ -39,7 +39,7 @@ typedef struct {
 
 typedef struct {
     char service[128], registry_name[128], dir[1024], selector_file[1024];
-    uint32_t open_type, selector_max, max_bytes, max_scalars, workers;
+    uint32_t open_type, selector_start, selector_max, max_bytes, max_scalars, workers;
     uint32_t checkpoint_every, type_max;
     uint64_t duration, iterations, seed;
 } config_t;
@@ -86,7 +86,7 @@ static void usage(FILE *out) {
     fprintf(out, "Usage:\n"
         "  odyssey-fuzz list [--class IOKitClass]\n"
         "  odyssey-fuzz scan [--class IOKitClass] [--type-max N]\n"
-        "  odyssey-fuzz profile --class IOKitClass [--type N] [--selector-max N]\n"
+        "  odyssey-fuzz profile --class IOKitClass [--type N] [--selector-start N] [--selector-max N]\n"
         "  odyssey-fuzz fuzz --class IOKitClass [options]\n"
         "  odyssey-fuzz replay --class IOKitClass --case path [--type N]\n"
         "  odyssey-fuzz selftest\n\n"
@@ -308,7 +308,7 @@ static int profile_service(const config_t *cfg) {
     IOObjectRelease(service);
     if (kr != KERN_SUCCESS) { fprintf(stderr, "IOServiceOpen: 0x%x\n", kr); return 1; }
     uint32_t hits = 0;
-    for (uint32_t selector = 0; selector < cfg->selector_max; selector++) {
+    for (uint32_t selector = cfg->selector_start; selector < cfg->selector_max; selector++) {
         uint64_t output_scalars[MAX_SCALARS] = {0};
         uint8_t output_bytes[MAX_BYTES] = {0};
         uint32_t scalar_count = MAX_SCALARS;
@@ -325,7 +325,8 @@ static int profile_service(const config_t *cfg) {
         }
     }
     IOServiceClose(connection);
-    fprintf(stderr, "calls=%u non_unsupported=%u\n", cfg->selector_max, hits);
+    fprintf(stderr, "calls=%u non_unsupported=%u\n",
+        cfg->selector_max - cfg->selector_start, hits);
     return 0;
 }
 
@@ -631,7 +632,9 @@ int main(int argc, char **argv) {
         {"type", required_argument, 0, 't'},
         {"workdir", required_argument, 0, 'd'}, {"workers", required_argument, 0, 'w'},
         {"duration", required_argument, 0, 'D'}, {"iterations", required_argument, 0, 'i'},
-        {"selector-max", required_argument, 0, 'S'}, {"max-bytes", required_argument, 0, 'B'},
+        {"selector-max", required_argument, 0, 'S'},
+        {"selector-start", required_argument, 0, 'Q'},
+        {"max-bytes", required_argument, 0, 'B'},
         {"max-scalars", required_argument, 0, 'N'}, {"seed", required_argument, 0, 's'},
         {"checkpoint-every", required_argument, 0, 'C'}, {"case", required_argument, 0, 'f'},
         {"type-max", required_argument, 0, 'T'},
@@ -655,6 +658,7 @@ int main(int argc, char **argv) {
         case 'D': cfg.duration = num; duration_set = true; break;
         case 'i': cfg.iterations = num; iterations_set = true; break;
         case 'S': if (num < 1 || num > 65536) return 2; cfg.selector_max = (uint32_t)num; break;
+        case 'Q': if (num >= 65536) return 2; cfg.selector_start = (uint32_t)num; break;
         case 'B': if (num > MAX_BYTES) return 2; cfg.max_bytes = (uint32_t)num; break;
         case 'N': if (num > MAX_SCALARS) return 2; cfg.max_scalars = (uint32_t)num; break;
         case 's': cfg.seed = num; break;
@@ -666,7 +670,10 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "list")) { list_services(cfg.service[0] ? cfg.service : NULL); return 0; }
     if (!strcmp(argv[1], "scan")) { scan_services(cfg.service[0] ? cfg.service : NULL, cfg.type_max); return 0; }
     if (!cfg.service[0]) { fprintf(stderr, "--class is required\n"); return 2; }
-    if (!strcmp(argv[1], "profile")) return profile_service(&cfg);
+    if (!strcmp(argv[1], "profile")) {
+        if (cfg.selector_start >= cfg.selector_max) return 2;
+        return profile_service(&cfg);
+    }
     if (!cfg.dir[0]) snprintf(cfg.dir, sizeof(cfg.dir), "runs/%s-%u", cfg.service, cfg.open_type);
     if (!strcmp(argv[1], "replay")) {
         if (!case_path) { fprintf(stderr, "--case is required\n"); return 2; }

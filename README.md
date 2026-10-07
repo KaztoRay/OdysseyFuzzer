@@ -58,6 +58,13 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
 
 `--selector-file`로 개행으로 구분된 셀렉터 번호를 주면 실행의 90%를 해당 번호에 집중하고 나머지는 전체 범위를 탐색합니다. 입력 길이는 흔한 구조체 크기를 우선 사용합니다. `profile --class CLASS --type N --selector-max 64`는 한 서비스의 빈 입력 호출 결과를 기록합니다. 각 호출 직전의 셀렉터를 표준 오류에 남기므로 호출이 멈춰도 마지막 시도를 확인할 수 있습니다. 프로파일 결과의 반환 코드 차이만으로 유효한 보안 취약점이라고 판단하지 않습니다.
 
+하나의 호출이 멈춰도 범위를 좁혀 확인하려면 각 셀렉터를 별도 프로세스에서 호출하는 실행기를 사용합니다. `--timeout`에 걸린 프로세스를 종료할 수 없는 경우 실행기를 중단하고 해당 셀렉터와 PID를 기록합니다.
+
+```sh
+python3 scripts/profile-sweep.py --class IOHIDSystem --name IOHIDSystem \
+  --type 1 --start 0 --end 64 --timeout 2 --output runs/iohid-profile.tsv
+```
+
 ## 패닉 리포트 수집
 
 재부팅 뒤 다음 퍼징 실행을 시작하기 전에 대상 Mac에서 실행합니다.
