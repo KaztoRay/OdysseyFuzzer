@@ -40,19 +40,20 @@ typedef struct {
 typedef struct {
     char service[128], registry_name[128], dir[1024], selector_file[1024];
     uint32_t open_type, selector_start, selector_max, max_bytes, max_scalars, workers;
-    uint32_t checkpoint_every, type_max;
+    uint32_t checkpoint_every, type_max, success_bias;
     uint64_t duration, iterations, seed;
 } config_t;
 
 typedef struct {
     config_t cfg;
     testcase_t *corpus[MAX_CASES];
+    uint32_t successful_indices[MAX_CASES];
     uint64_t seen[SEEN_SLOTS];
-    size_t count;
+    size_t count, successful_count;
     uint32_t active_selectors[MAX_ACTIVE_SELECTORS], active_count;
     pthread_mutex_t lock;
     volatile sig_atomic_t stop;
-    uint64_t executions, discoveries, errors;
+    uint64_t executions, discoveries, errors, success_seed_uses;
     uint64_t successes, unsupported, bad_arguments, other_returns;
     struct timespec started;
 } state_t;
@@ -93,7 +94,8 @@ static void usage(FILE *out) {
         "Options: --type N (default 0), --name REGISTRY_NAME, --workdir PATH, --workers N,\n"
         "  --duration SEC, --iterations N, --selector-max N,\n"
         "  --max-bytes N, --max-scalars N, --seed N, --selector-file PATH,\n"
-        "  --checkpoint-every N (1=durable, larger=faster), --type-max N\n");
+        "  --checkpoint-every N (1=durable, larger=faster), --type-max N,\n"
+        "  --success-bias 0-100 (default 0; successful corpus selection chance)\n");
 }
 
 static bool parse_u64(const char *s, uint64_t *out) {
@@ -136,7 +138,7 @@ static bool write_all(int fd, const void *data, size_t len) {
     return true;
 }
 
-static bool read_case(const char *path, testcase_t *tc) {
+static bool read_case(const char *path, testcase_t *tc, bool *result_observed) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     memset(tc, 0, sizeof(*tc));
@@ -145,6 +147,7 @@ static bool read_case(const char *path, testcase_t *tc) {
     bool ok = (size == sizeof(*tc) || old) && fgetc(f) == EOF;
     if (old) tc->version = CASE_VERSION;
     ok = ok && valid_case(tc);
+    if (result_observed) *result_observed = ok && !old;
     fclose(f);
     return ok;
 }
@@ -182,11 +185,15 @@ static bool mark_seen(state_t *s, uint64_t key) {
     return false;
 }
 
-static bool append_case(state_t *s, const testcase_t *tc) {
+static bool append_case(state_t *s, const testcase_t *tc, bool result_observed) {
     if (s->count >= MAX_CASES) return false;
     testcase_t *copy = malloc(sizeof(*copy));
     if (!copy) return false;
     *copy = *tc;
+    if (result_observed && tc->feedback && tc->result_code == KERN_SUCCESS &&
+        tc->selector < s->cfg.selector_max &&
+        tc->scalar_count <= s->cfg.max_scalars && tc->byte_count <= s->cfg.max_bytes)
+        s->successful_indices[s->successful_count++] = (uint32_t)s->count;
     s->corpus[s->count++] = copy;
     return true;
 }
@@ -203,8 +210,9 @@ static void load_corpus(state_t *s) {
         char path[1400];
         snprintf(path, sizeof(path), "%s/%s", pattern, ent->d_name);
         testcase_t tc;
-        if (!read_case(path, &tc)) continue;
-        if (append_case(s, &tc) && tc.feedback) mark_seen(s, tc.feedback);
+        bool result_observed;
+        if (!read_case(path, &tc, &result_observed)) continue;
+        if (append_case(s, &tc, result_observed) && tc.feedback) mark_seen(s, tc.feedback);
     }
     closedir(dir);
 }
@@ -353,11 +361,33 @@ static uint32_t choose_byte_count(worker_t *w) {
     return sizes[rnd(w, n)];
 }
 
+/* Called while the corpus lock is held. The index table avoids a corpus scan
+ * for every mutation and is updated whenever an observed success is appended. */
+static size_t choose_corpus_index(worker_t *w, bool *from_success) {
+    state_t *s = w->state;
+    *from_success = false;
+    if (s->cfg.success_bias && s->successful_count &&
+        rnd(w, 100) < s->cfg.success_bias) {
+        *from_success = true;
+        return s->successful_indices[rnd(w, (uint32_t)s->successful_count)];
+    }
+    return rnd(w, (uint32_t)s->count);
+}
+
+static void bound_to_config(worker_t *w, testcase_t *tc) {
+    const config_t *cfg = &w->state->cfg;
+    if (tc->selector >= cfg->selector_max) tc->selector = choose_selector(w);
+    if (tc->scalar_count > cfg->max_scalars) tc->scalar_count = cfg->max_scalars;
+    if (tc->byte_count > cfg->max_bytes) tc->byte_count = cfg->max_bytes;
+}
+
 static void mutate(worker_t *w, testcase_t *tc) {
     state_t *s = w->state;
+    bool from_success = false;
     pthread_mutex_lock(&s->lock);
     if (s->count && rnd(w, 10) < 8) {
-        *tc = *s->corpus[rnd(w, (uint32_t)s->count)];
+        *tc = *s->corpus[choose_corpus_index(w, &from_success)];
+        if (from_success) s->success_seed_uses++;
     } else {
         memset(tc, 0, sizeof(*tc));
         tc->magic = CASE_MAGIC; tc->version = CASE_VERSION;
@@ -368,7 +398,9 @@ static void mutate(worker_t *w, testcase_t *tc) {
             tc->scalar[i] = boundaries[rnd(w, sizeof(boundaries) / sizeof(boundaries[0]))];
     }
     pthread_mutex_unlock(&s->lock);
-    if (s->active_count && rnd(w, 5) != 0) tc->selector = choose_selector(w);
+    bound_to_config(w, tc);
+    if (!from_success && s->active_count && rnd(w, 5) != 0)
+        tc->selector = choose_selector(w);
     tc->feedback = 0;
     tc->result_code = 0;
     tc->result_scalars = 0;
@@ -376,7 +408,9 @@ static void mutate(worker_t *w, testcase_t *tc) {
     unsigned changes = 1 + rnd(w, 5);
     for (unsigned c = 0; c < changes; c++) {
         switch (rnd(w, 10)) {
-        case 0: tc->selector = choose_selector(w); break;
+        case 0:
+            if (!from_success || rnd(w, 5) == 0) tc->selector = choose_selector(w);
+            break;
         case 1: tc->scalar_count = rnd(w, s->cfg.max_scalars + 1); break;
         case 2: tc->byte_count = choose_byte_count(w); break;
         case 3:
@@ -482,7 +516,7 @@ static void *worker_main(void *arg) {
         pthread_mutex_lock(&s->lock);
         if (mark_seen(s, key)) {
             tc.feedback = key;
-            if (append_case(s, &tc)) {
+            if (append_case(s, &tc, true)) {
                 if (!save_case(s, &tc)) fprintf(stderr, "worker %u: could not save corpus case\n", w->id);
                 s->discoveries++;
             }
@@ -501,13 +535,17 @@ static void print_stats(state_t *s) {
     uint64_t execs = __atomic_load_n(&s->executions, __ATOMIC_RELAXED);
     pthread_mutex_lock(&s->lock);
     size_t count = s->count;
+    size_t successful_count = s->successful_count;
     uint64_t discoveries = s->discoveries;
+    uint64_t success_seed_uses = s->success_seed_uses;
     pthread_mutex_unlock(&s->lock);
-    fprintf(stderr, "executions=%" PRIu64 " rate=%.1f/s corpus=%zu new=%" PRIu64
-        " success=%" PRIu64 " unsupported=%" PRIu64 " bad_argument=%" PRIu64
+    fprintf(stderr, "executions=%" PRIu64 " rate=%.1f/s corpus=%zu successful_corpus=%zu new=%" PRIu64
+        " success_seed_uses=%" PRIu64 " success=%" PRIu64
+        " unsupported=%" PRIu64 " bad_argument=%" PRIu64
         " other=%" PRIu64 " errors=%" PRIu64 "\n",
-        execs, ms ? (double)execs * 1000 / ms : 0, count, discoveries,
-        s->successes, s->unsupported, s->bad_arguments, s->other_returns, s->errors);
+        execs, ms ? (double)execs * 1000 / ms : 0, count, successful_count,
+        discoveries, success_seed_uses, s->successes, s->unsupported,
+        s->bad_arguments, s->other_returns, s->errors);
 }
 
 static int fuzz(config_t cfg) {
@@ -529,8 +567,9 @@ static int fuzz(config_t cfg) {
     pthread_mutex_init(&s->lock, NULL);
     if (!load_selectors(s)) { free(s); return 1; }
     load_corpus(s);
-    fprintf(stderr, "Loaded %zu corpus cases; class=%s type=%u workers=%u active_selectors=%u\n",
-        s->count, cfg.service, cfg.open_type, cfg.workers, s->active_count);
+    fprintf(stderr, "Loaded %zu corpus cases (%zu eligible successes); class=%s type=%u workers=%u active_selectors=%u success_bias=%u\n",
+        s->count, s->successful_count, cfg.service, cfg.open_type, cfg.workers,
+        s->active_count, cfg.success_bias);
     clock_gettime(CLOCK_MONOTONIC, &s->started);
     pthread_t *threads = calloc(cfg.workers, sizeof(*threads));
     worker_t *workers = calloc(cfg.workers, sizeof(*workers));
@@ -552,7 +591,7 @@ static int fuzz(config_t cfg) {
 
 static int replay(const config_t *cfg, const char *path) {
     testcase_t tc;
-    if (!read_case(path, &tc)) { fprintf(stderr, "Invalid case: %s\n", path); return 1; }
+    if (!read_case(path, &tc, NULL)) { fprintf(stderr, "Invalid case: %s\n", path); return 1; }
     io_service_t service = find_service(cfg->service, cfg->registry_name);
     if (!service) { fprintf(stderr, "Class not found: %s\n", cfg->service); return 1; }
     io_connect_t connection = IO_OBJECT_NULL;
@@ -580,8 +619,76 @@ static int selftest(void) {
         mutate(&w, &tc);
         if (!valid_case(&tc) || tc.selector >= s->cfg.selector_max ||
             tc.scalar_count > s->cfg.max_scalars || tc.byte_count > s->cfg.max_bytes) return 1;
-        if (i % 100 == 0) append_case(s, &tc);
+        if (i % 100 == 0 && !append_case(s, &tc, false)) return 1;
     }
+    if (s->successful_count || s->success_seed_uses) return 1;
+    s->cfg.success_bias = 100;
+    bool from_success;
+    for (int i = 0; i < 100; i++) {
+        size_t chosen = choose_corpus_index(&w, &from_success);
+        if (from_success || chosen >= s->count) return 1;
+    }
+    testcase_t success = *s->corpus[0];
+    success.selector = 255;
+    success.scalar_count = 1;
+    success.byte_count = 8;
+    success.feedback = 0xabc;
+    success.result_code = KERN_SUCCESS;
+    size_t success_index = s->count;
+    if (!append_case(s, &success, true) || s->successful_count != 1 ||
+        s->successful_indices[0] != success_index) return 1;
+    testcase_t unobserved = success;
+    unobserved.selector = 254;
+    unobserved.feedback++;
+    if (!append_case(s, &unobserved, false) || s->successful_count != 1) return 1;
+    testcase_t too_large = success;
+    too_large.selector = s->cfg.selector_max + 1;
+    too_large.scalar_count = MAX_SCALARS;
+    too_large.byte_count = MAX_BYTES;
+    too_large.feedback += 2;
+    too_large.result_code = kIOReturnBadArgument;
+    s->cfg.max_scalars = 8;
+    s->cfg.max_bytes = 8;
+    if (!append_case(s, &too_large, true) || s->successful_count != 1) return 1;
+    state_t *bounds_state = calloc(1, sizeof(*bounds_state));
+    if (!bounds_state) return 1;
+    bounds_state->cfg = s->cfg;
+    if (pthread_mutex_init(&bounds_state->lock, NULL)) return 1;
+    if (!append_case(bounds_state, &too_large, true) || bounds_state->successful_count) return 1;
+    worker_t bounds_worker = {.state=bounds_state, .rng=98765};
+    for (int i = 0; i < 1000; i++) {
+        testcase_t bounded;
+        mutate(&bounds_worker, &bounded);
+        if (bounded.selector >= bounds_state->cfg.selector_max ||
+            bounded.scalar_count > bounds_state->cfg.max_scalars ||
+            bounded.byte_count > bounds_state->cfg.max_bytes) return 1;
+    }
+    free(bounds_state->corpus[0]);
+    pthread_mutex_destroy(&bounds_state->lock);
+    free(bounds_state);
+    s->cfg.success_bias = 0;
+    worker_t baseline = w;
+    size_t unbiased = choose_corpus_index(&w, &from_success);
+    if (from_success || unbiased != rnd(&baseline, (uint32_t)s->count) ||
+        w.rng != baseline.rng) return 1;
+    s->cfg.success_bias = 100;
+    for (int i = 0; i < 1000; i++) {
+        size_t chosen = choose_corpus_index(&w, &from_success);
+        if (!from_success || chosen != success_index) return 1;
+    }
+    s->active_count = 2;
+    s->active_selectors[0] = 13;
+    s->active_selectors[1] = 42;
+    unsigned preserved = 0;
+    for (int i = 0; i < 10000; i++) {
+        testcase_t tc;
+        mutate(&w, &tc);
+        if (!valid_case(&tc) || tc.selector >= s->cfg.selector_max ||
+            tc.scalar_count > s->cfg.max_scalars || tc.byte_count > s->cfg.max_bytes) return 1;
+        preserved += tc.selector == success.selector;
+    }
+    if (preserved < 6000 || s->success_seed_uses < 7000 ||
+        s->success_seed_uses > 9000) return 1;
     uint64_t k = feedback_key(s->corpus[0], KERN_SUCCESS, 0, 0);
     if (!mark_seen(s, k) || mark_seen(s, k)) return 1;
     char temp[] = "/tmp/odyssey-selftest.XXXXXX";
@@ -590,20 +697,37 @@ static int selftest(void) {
     char corpus_dir[1150], path[1280];
     snprintf(corpus_dir, sizeof(corpus_dir), "%s/corpus", temp);
     if (!make_dir(corpus_dir)) return 1;
-    testcase_t sample = *s->corpus[0];
+    testcase_t sample = success;
     sample.feedback = k;
+    sample.result_code = KERN_SUCCESS;
     if (!save_case(s, &sample)) return 1;
     snprintf(path, sizeof(path), "%s/%016" PRIx64 ".case", corpus_dir, case_hash(&sample));
     testcase_t loaded;
-    if (!read_case(path, &loaded) || loaded.feedback != k ||
+    bool observed = false;
+    if (!read_case(path, &loaded, &observed) || !observed || loaded.feedback != k ||
         case_hash(&loaded) != case_hash(&sample)) return 1;
+    state_t *loaded_state = calloc(1, sizeof(*loaded_state));
+    if (!loaded_state) return 1;
+    loaded_state->cfg = s->cfg;
+    load_corpus(loaded_state);
+    if (loaded_state->count != 1 || loaded_state->successful_count != 1) return 1;
+    free(loaded_state->corpus[0]);
+    free(loaded_state);
     FILE *legacy = fopen(path, "wb");
     if (!legacy) return 1;
     sample.version = 1;
     if (fwrite(&sample, 1, offsetof(testcase_t, result_code), legacy) !=
         offsetof(testcase_t, result_code)) return 1;
     fclose(legacy);
-    if (!read_case(path, &loaded) || loaded.version != CASE_VERSION) return 1;
+    if (!read_case(path, &loaded, &observed) || observed ||
+        loaded.version != CASE_VERSION) return 1;
+    loaded_state = calloc(1, sizeof(*loaded_state));
+    if (!loaded_state) return 1;
+    loaded_state->cfg = s->cfg;
+    load_corpus(loaded_state);
+    if (loaded_state->count != 1 || loaded_state->successful_count != 0) return 1;
+    free(loaded_state->corpus[0]);
+    free(loaded_state);
     unlink(path);
     rmdir(corpus_dir);
     rmdir(temp);
@@ -639,6 +763,7 @@ int main(int argc, char **argv) {
         {"checkpoint-every", required_argument, 0, 'C'}, {"case", required_argument, 0, 'f'},
         {"type-max", required_argument, 0, 'T'},
         {"selector-file", required_argument, 0, 'F'},
+        {"success-bias", required_argument, 0, 'P'},
         {"help", no_argument, 0, 'h'}, {0,0,0,0}
     };
     optind = 2;
@@ -664,6 +789,7 @@ int main(int argc, char **argv) {
         case 's': cfg.seed = num; break;
         case 'C': if (num < 1 || num > 1000000) return 2; cfg.checkpoint_every = (uint32_t)num; break;
         case 'T': if (num > 255) return 2; cfg.type_max = (uint32_t)num; break;
+        case 'P': if (num > 100) return 2; cfg.success_bias = (uint32_t)num; break;
         default: usage(stderr); return 2;
         }
     }

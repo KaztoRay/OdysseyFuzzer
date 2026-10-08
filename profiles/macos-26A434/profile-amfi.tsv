@@ -1,0 +1,65 @@
+class	type	name	selector	status	return	out_scalars	out_bytes
+AppleMobileFileIntegrity	0		0	unsupported			
+AppleMobileFileIntegrity	0		1	unsupported			
+AppleMobileFileIntegrity	0		2	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		3	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		4	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		5	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		6	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		7	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		8	unsupported			
+AppleMobileFileIntegrity	0		9	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		10	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		11	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		12	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		13	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		14	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		15	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		16	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		17	non_unsupported	0xe00002c2	16	4096
+AppleMobileFileIntegrity	0		18	unsupported			
+AppleMobileFileIntegrity	0		19	unsupported			
+AppleMobileFileIntegrity	0		20	unsupported			
+AppleMobileFileIntegrity	0		21	unsupported			
+AppleMobileFileIntegrity	0		22	unsupported			
+AppleMobileFileIntegrity	0		23	unsupported			
+AppleMobileFileIntegrity	0		24	unsupported			
+AppleMobileFileIntegrity	0		25	unsupported			
+AppleMobileFileIntegrity	0		26	unsupported			
+AppleMobileFileIntegrity	0		27	unsupported			
+AppleMobileFileIntegrity	0		28	unsupported			
+AppleMobileFileIntegrity	0		29	unsupported			
+AppleMobileFileIntegrity	0		30	unsupported			
+AppleMobileFileIntegrity	0		31	unsupported			
+AppleMobileFileIntegrity	0		32	unsupported			
+AppleMobileFileIntegrity	0		33	unsupported			
+AppleMobileFileIntegrity	0		34	unsupported			
+AppleMobileFileIntegrity	0		35	unsupported			
+AppleMobileFileIntegrity	0		36	unsupported			
+AppleMobileFileIntegrity	0		37	unsupported			
+AppleMobileFileIntegrity	0		38	unsupported			
+AppleMobileFileIntegrity	0		39	unsupported			
+AppleMobileFileIntegrity	0		40	unsupported			
+AppleMobileFileIntegrity	0		41	unsupported			
+AppleMobileFileIntegrity	0		42	unsupported			
+AppleMobileFileIntegrity	0		43	unsupported			
+AppleMobileFileIntegrity	0		44	unsupported			
+AppleMobileFileIntegrity	0		45	unsupported			
+AppleMobileFileIntegrity	0		46	unsupported			
+AppleMobileFileIntegrity	0		47	unsupported			
+AppleMobileFileIntegrity	0		48	unsupported			
+AppleMobileFileIntegrity	0		49	unsupported			
+AppleMobileFileIntegrity	0		50	unsupported			
+AppleMobileFileIntegrity	0		51	unsupported			
+AppleMobileFileIntegrity	0		52	unsupported			
+AppleMobileFileIntegrity	0		53	unsupported			
+AppleMobileFileIntegrity	0		54	unsupported			
+AppleMobileFileIntegrity	0		55	unsupported			
+AppleMobileFileIntegrity	0		56	unsupported			
+AppleMobileFileIntegrity	0		57	unsupported			
+AppleMobileFileIntegrity	0		58	unsupported			
+AppleMobileFileIntegrity	0		59	unsupported			
+AppleMobileFileIntegrity	0		60	unsupported			
+AppleMobileFileIntegrity	0		61	unsupported			
+AppleMobileFileIntegrity	0		62	unsupported			
+AppleMobileFileIntegrity	0		63	unsupported			

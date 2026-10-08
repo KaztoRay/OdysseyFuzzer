@@ -8,6 +8,7 @@
 #include <getopt.h>
 #include <inttypes.h>
 #include <stddef.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,10 +21,14 @@
 
 #define CASE_MAGIC 0x4f445953U
 #define CASE_VERSION 2U
-#define MAX_CASES 10000
+#define MAX_CASES 50000
 #define MAX_ALLOC (1024U * 1024U)
-#define SEEN_SLOTS 32768U
+#define SEEN_SLOTS 131072U
 #define RESULT_OBSERVED (1U << 31)
+#define RACE_OPERATION 128U
+#define RACE_MODE_SHIFT 8U
+#define RACE_MODE_MASK (3U << RACE_MODE_SHIFT)
+#define RACE_ROUNDS 8U
 
 typedef struct {
     uint32_t magic, version, width, height, bytes_per_element, pixel_format;
@@ -36,14 +41,27 @@ typedef struct {
 typedef struct {
     bool created, locked, lookup, port, value_roundtrip;
     bool batch_roundtrip, use_count_roundtrip, purge_roundtrip;
+    bool race_completed, race_api_success;
     uint32_t alloc_size, lock_result, plane_count, purge_state;
 } result_t;
 
 typedef struct {
     char workdir[1024];
     uint64_t seed, duration, iterations;
-    uint32_t checkpoint_every, worker_id;
+    uint32_t checkpoint_every, worker_id, race_percent;
 } config_t;
+
+typedef struct {
+    IOSurfaceRef surface;
+    CFDataRef values[2];
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    unsigned ready, mode;
+    bool go;
+    uint32_t observations[2];
+} race_context_t;
+
+typedef struct { race_context_t *context; unsigned id; } race_worker_t;
 
 static volatile sig_atomic_t stop_requested;
 static surface_case_t *corpus[MAX_CASES];
@@ -65,6 +83,10 @@ static uint64_t rand64(void) {
 }
 
 static uint32_t rnd(uint32_t max) { return max ? (uint32_t)(rand64() % max) : 0; }
+
+static unsigned race_mode(const surface_case_t *tc) {
+    return ((tc->operation_mask & RACE_MODE_MASK) >> RACE_MODE_SHIFT) % 3;
+}
 
 static bool feedback_present(uint64_t key) {
     if (!key) key = 1;
@@ -149,18 +171,32 @@ static uint64_t hash_case(const surface_case_t *tc) {
     return h;
 }
 
-static bool save_case(const config_t *cfg, const surface_case_t *tc) {
+typedef enum { SAVE_ERROR = -1, SAVE_EXISTS = 0, SAVE_NEW = 1 } save_status_t;
+
+static save_status_t save_case(const config_t *cfg, const surface_case_t *tc,
+                               bool replace) {
     char path[1280], tmp[1280];
-    uint64_t hash = hash_case(tc);
+    uint64_t hash = replace ? hash_case(tc) : tc->feedback;
     snprintf(path, sizeof(path), "%s/corpus/%016" PRIx64 ".case", cfg->workdir, hash);
     snprintf(tmp, sizeof(tmp), "%s/corpus/.%016" PRIx64 ".%d.tmp", cfg->workdir, hash, getpid());
     int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (fd < 0) return false;
+    if (fd < 0) return SAVE_ERROR;
     bool ok = write_all(fd, tc, sizeof(*tc)) && fsync(fd) == 0;
     if (close(fd)) ok = false;
-    if (ok) ok = rename(tmp, path) == 0;
-    if (!ok) unlink(tmp);
-    return ok;
+    if (!ok) { unlink(tmp); return SAVE_ERROR; }
+    if (replace) {
+        ok = rename(tmp, path) == 0;
+        if (!ok) unlink(tmp);
+        return ok ? SAVE_NEW : SAVE_ERROR;
+    }
+    ok = link(tmp, path) == 0;
+    int saved_errno = errno;
+    unlink(tmp);
+    if (ok) return SAVE_NEW;
+    if (saved_errno != EEXIST) return SAVE_ERROR;
+    surface_case_t existing;
+    return read_case(path, &existing) && existing.feedback == tc->feedback ?
+        SAVE_EXISTS : SAVE_ERROR;
 }
 
 static void load_corpus(const config_t *cfg) {
@@ -177,8 +213,11 @@ static void load_corpus(const config_t *cfg) {
         surface_case_t *tc = malloc(sizeof(*tc));
         if (!tc) break;
         if (read_case(file, tc)) {
-            corpus[corpus_count++] = tc;
-            if (tc->feedback) feedback_add(tc->feedback);
+            if (tc->feedback && feedback_present(tc->feedback)) free(tc);
+            else {
+                corpus[corpus_count++] = tc;
+                if (tc->feedback) feedback_add(tc->feedback);
+            }
         }
         else free(tc);
     }
@@ -214,7 +253,7 @@ static void normalize(surface_case_t *tc) {
     tc->result_flags = tc->result_alloc_size = tc->result_lock = tc->result_planes = 0;
 }
 
-static void generate(surface_case_t *tc) {
+static void generate(surface_case_t *tc, const config_t *cfg) {
     if (corpus_count && rnd(10) < 7) {
         uint32_t chosen = rnd(corpus_count);
         if (rnd(5) != 0) {
@@ -256,12 +295,89 @@ static void generate(surface_case_t *tc) {
     }
     if (tc->data_len) tc->data[rnd(tc->data_len)] = (uint8_t)rand64();
     normalize(tc);
+    tc->operation_mask &= ~(RACE_OPERATION | RACE_MODE_MASK);
+    if (cfg->race_percent && rnd(100) < cfg->race_percent)
+        tc->operation_mask |= RACE_OPERATION | (rnd(3) << RACE_MODE_SHIFT);
 }
 
 static void set_number(CFMutableDictionaryRef dict, CFStringRef key, uint64_t value) {
     int64_t signed_value = (int64_t)value;
     CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &signed_value);
     if (number) { CFDictionarySetValue(dict, key, number); CFRelease(number); }
+}
+
+static void *race_worker_main(void *arg) {
+    race_worker_t *worker = arg;
+    race_context_t *ctx = worker->context;
+    pthread_mutex_lock(&ctx->mutex);
+    ctx->ready++;
+    pthread_cond_broadcast(&ctx->cond);
+    while (!ctx->go) pthread_cond_wait(&ctx->cond, &ctx->mutex);
+    pthread_mutex_unlock(&ctx->mutex);
+    for (unsigned i = 0; i < RACE_ROUNDS; i++) {
+        if (ctx->mode == 0) {
+            IOSurfaceSetValue(ctx->surface, CFSTR("OdysseyRace"), ctx->values[worker->id]);
+            CFTypeRef copy = IOSurfaceCopyValue(ctx->surface, CFSTR("OdysseyRace"));
+            if (copy) { ctx->observations[worker->id]++; CFRelease(copy); }
+            IOSurfaceRemoveValue(ctx->surface, CFSTR("OdysseyRace"));
+        } else if (ctx->mode == 1) {
+            IOSurfaceIncrementUseCount(ctx->surface);
+            if (IOSurfaceIsInUse(ctx->surface)) ctx->observations[worker->id]++;
+            IOSurfaceDecrementUseCount(ctx->surface);
+        } else {
+            mach_port_t port = IOSurfaceCreateMachPort(ctx->surface);
+            if (!MACH_PORT_VALID(port)) continue;
+            IOSurfaceRef lookup = IOSurfaceLookupFromMachPort(port);
+            if (lookup) { ctx->observations[worker->id]++; CFRelease(lookup); }
+            mach_port_deallocate(mach_task_self(), port);
+        }
+    }
+    return NULL;
+}
+
+static bool race_surface(IOSurfaceRef surface, const surface_case_t *tc, bool *api_success) {
+    race_context_t ctx = {.surface=surface, .mode=race_mode(tc)};
+    if (ctx.mode == 0) {
+        uint8_t second[sizeof(tc->data)] = {0};
+        memcpy(second, tc->data, tc->data_len);
+        second[0] ^= 1;
+        ctx.values[0] = CFDataCreate(kCFAllocatorDefault, tc->data, tc->data_len);
+        ctx.values[1] = CFDataCreate(kCFAllocatorDefault, second,
+            tc->data_len ? tc->data_len : 1);
+        if (!ctx.values[0] || !ctx.values[1]) {
+            if (ctx.values[0]) CFRelease(ctx.values[0]);
+            if (ctx.values[1]) CFRelease(ctx.values[1]);
+            return false;
+        }
+    }
+    if (pthread_mutex_init(&ctx.mutex, NULL)) goto cleanup_values;
+    if (pthread_cond_init(&ctx.cond, NULL)) {
+        pthread_mutex_destroy(&ctx.mutex);
+        goto cleanup_values;
+    }
+    race_worker_t workers[2] = {{.context=&ctx, .id=0}, {.context=&ctx, .id=1}};
+    pthread_t threads[2];
+    unsigned started = 0;
+    for (; started < 2; started++)
+        if (pthread_create(&threads[started], NULL, race_worker_main, &workers[started])) break;
+    pthread_mutex_lock(&ctx.mutex);
+    while (started == 2 && ctx.ready < 2) pthread_cond_wait(&ctx.cond, &ctx.mutex);
+    ctx.go = true;
+    pthread_cond_broadcast(&ctx.cond);
+    pthread_mutex_unlock(&ctx.mutex);
+    for (unsigned i = 0; i < started; i++) pthread_join(threads[i], NULL);
+    *api_success = started == 2 && ctx.observations[0] + ctx.observations[1] > 0;
+    if (ctx.mode == 0) IOSurfaceRemoveValue(surface, CFSTR("OdysseyRace"));
+    pthread_cond_destroy(&ctx.cond);
+    pthread_mutex_destroy(&ctx.mutex);
+    if (ctx.values[0]) CFRelease(ctx.values[0]);
+    if (ctx.values[1]) CFRelease(ctx.values[1]);
+    return started == 2;
+
+cleanup_values:
+    if (ctx.values[0]) CFRelease(ctx.values[0]);
+    if (ctx.values[1]) CFRelease(ctx.values[1]);
+    return false;
 }
 
 static result_t execute(const surface_case_t *tc) {
@@ -377,6 +493,8 @@ static result_t execute(const surface_case_t *tc) {
         out.purge_roundtrip = first == KERN_SUCCESS && queried == KERN_SUCCESS &&
             restored == KERN_SUCCESS;
     }
+    if (tc->operation_mask & RACE_OPERATION)
+        out.race_completed = race_surface(surface, tc, &out.race_api_success);
     CFRelease(surface);
     return out;
 }
@@ -388,7 +506,9 @@ static void record_result(surface_case_t *tc, const result_t *r) {
     tc->result_flags |= ((uint32_t)r->batch_roundtrip << 5) |
         ((uint32_t)r->use_count_roundtrip << 6) |
         ((uint32_t)r->purge_roundtrip << 7) |
-        ((r->purge_state & 3U) << 8);
+        ((r->purge_state & 3U) << 8) |
+        ((uint32_t)r->race_completed << 10) |
+        ((uint32_t)r->race_api_success << 11);
     tc->result_alloc_size = r->alloc_size;
     tc->result_lock = r->lock_result;
     tc->result_planes = r->plane_count;
@@ -402,12 +522,12 @@ static bool upgrade_corpus(const config_t *cfg, int pending_fd) {
             return false;
         result_t r = execute(tc);
         record_result(tc, &r);
-        if (!save_case(cfg, tc)) return false;
+        if (save_case(cfg, tc, true) != SAVE_NEW) return false;
     }
     return true;
 }
 
-static uint64_t feedback_key(const result_t *r) {
+static uint64_t feedback_key(const surface_case_t *tc, const result_t *r) {
     uint64_t bits = (uint64_t)r->created | ((uint64_t)r->locked << 1) |
         ((uint64_t)r->lookup << 2) | ((uint64_t)r->port << 3) |
         ((uint64_t)r->value_roundtrip << 4) |
@@ -416,10 +536,16 @@ static uint64_t feedback_key(const result_t *r) {
         ((uint64_t)r->purge_roundtrip << 7);
     uint32_t bucket = 0, size = r->alloc_size;
     while (size >>= 1) bucket++;
-    return mix(bits ^ ((uint64_t)bucket << 8) ^
+    uint64_t key = mix(bits ^ ((uint64_t)bucket << 8) ^
         ((uint64_t)(r->plane_count & 7) << 16) ^
         ((uint64_t)(r->purge_state & 3) << 24) ^
         ((uint64_t)r->lock_result << 32));
+    if ((tc->operation_mask & RACE_OPERATION) && r->race_completed)
+        key = mix(key ^ UINT64_C(0x5261636500000000) ^
+            ((uint64_t)race_mode(tc) << 8) ^
+            ((uint64_t)r->race_completed << 16) ^
+            ((uint64_t)r->race_api_success << 17));
+    return key ? key : 1;
 }
 
 static uint64_t now_ms(void) {
@@ -430,7 +556,7 @@ static uint64_t now_ms(void) {
 
 static void usage(void) {
     fprintf(stderr, "Usage: odyssey-surface fuzz [--duration SEC] [--iterations N] [--workdir PATH] "
-        "[--checkpoint-every N] [--worker-id N] [--seed N]\n"
+        "[--checkpoint-every N] [--worker-id N] [--seed N] [--race-percent 0-100]\n"
         "       odyssey-surface replay --case PATH\n"
         "       odyssey-surface selftest\n");
 }
@@ -457,6 +583,7 @@ int main(int argc, char **argv) {
         {"workdir", required_argument, 0, 'w'}, {"checkpoint-every", required_argument, 0, 'c'},
         {"seed", required_argument, 0, 's'}, {"case", required_argument, 0, 'f'},
         {"worker-id", required_argument, 0, 'W'},
+        {"race-percent", required_argument, 0, 'R'},
         {0,0,0,0}
     };
     optind = 2;
@@ -474,6 +601,7 @@ int main(int argc, char **argv) {
         else if (opt == 's') cfg.seed = n;
         else if (opt == 'c') { if (n < 1 || n > 1000000) return 2; cfg.checkpoint_every = (uint32_t)n; }
         else if (opt == 'W') { if (n > 63) return 2; cfg.worker_id = (uint32_t)n; }
+        else if (opt == 'R') { if (n > 100) return 2; cfg.race_percent = (uint32_t)n; }
         else return 2;
     }
     rng_state = mix(cfg.seed);
@@ -484,9 +612,18 @@ int main(int argc, char **argv) {
         if (!feedback_present(0x1234) || feedback_present(0x5678)) return 1;
         for (unsigned i = 0; i < 100000; i++) {
             surface_case_t tc;
-            generate(&tc);
+            generate(&tc, &cfg);
             if (!valid_case(&tc)) return 1;
         }
+        cfg.race_percent = 100;
+        bool modes[3] = {0};
+        for (unsigned i = 0; i < 100; i++) {
+            surface_case_t race_case;
+            generate(&race_case, &cfg);
+            if (!(race_case.operation_mask & RACE_OPERATION)) return 1;
+            modes[race_mode(&race_case)] = true;
+        }
+        if (!modes[0] || !modes[1] || !modes[2]) return 1;
         surface_case_t original = {0}, loaded;
         original.magic = CASE_MAGIC;
         original.version = 1;
@@ -506,6 +643,22 @@ int main(int argc, char **argv) {
         else { ok = ok && write_all(test_fd, &original, sizeof(original)); close(test_fd); }
         ok = ok && read_case(test_path, &loaded) && loaded.result_flags == 3;
         unlink(test_path);
+        char save_dir[] = "/tmp/odyssey-surface-save-XXXXXX";
+        if (!mkdtemp(save_dir)) return 1;
+        snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", save_dir);
+        char corpus_dir[1200], saved_path[1280];
+        snprintf(corpus_dir, sizeof(corpus_dir), "%s/corpus", save_dir);
+        if (!make_dir(corpus_dir)) return 1;
+        original.feedback = UINT64_C(0x123456789abcdef0);
+        ok = ok && save_case(&cfg, &original, false) == SAVE_NEW;
+        original.result_flags = 9;
+        ok = ok && save_case(&cfg, &original, false) == SAVE_EXISTS;
+        snprintf(saved_path, sizeof(saved_path), "%s/%016" PRIx64 ".case",
+            corpus_dir, original.feedback);
+        ok = ok && read_case(saved_path, &loaded) && loaded.result_flags == 3;
+        unlink(saved_path);
+        rmdir(corpus_dir);
+        rmdir(save_dir);
         if (!ok) return 1;
         puts("surface selftest passed"); return 0;
     }
@@ -513,10 +666,11 @@ int main(int argc, char **argv) {
         surface_case_t tc;
         if (!case_path || !read_case(case_path, &tc)) return 2;
         result_t r = execute(&tc);
-        printf("saved_flags=0x%x created=%u locked=%u lookup=%u port=%u value=%u batch=%u use_count=%u purge=%u purge_state=%u planes=%u alloc=%u lock_return=0x%x\n",
+        printf("saved_flags=0x%x created=%u locked=%u lookup=%u port=%u value=%u batch=%u use_count=%u purge=%u race=%u race_mode=%u race_api_success=%u purge_state=%u planes=%u alloc=%u lock_return=0x%x\n",
             tc.result_flags,
             r.created, r.locked, r.lookup, r.port, r.value_roundtrip,
-            r.batch_roundtrip, r.use_count_roundtrip, r.purge_roundtrip, r.purge_state,
+            r.batch_roundtrip, r.use_count_roundtrip, r.purge_roundtrip,
+            r.race_completed, race_mode(&tc), r.race_api_success, r.purge_state,
             r.plane_count, r.alloc_size, r.lock_result);
         return 0;
     }
@@ -541,28 +695,39 @@ int main(int argc, char **argv) {
         close(pending_fd);
         return 1;
     }
-    uint64_t started = now_ms(), executions = 0, created = 0, locked = 0, new_cases = 0;
+    uint64_t started = now_ms(), executions = 0, created = 0, locked = 0;
+    uint64_t race_runs = 0, race_completed = 0, new_cases = 0;
+    uint64_t race_modes[3] = {0};
+    bool save_error = false;
     while (!stop_requested && (!cfg.duration || now_ms() - started < cfg.duration * 1000) &&
         (!cfg.iterations || executions < cfg.iterations)) {
         surface_case_t tc;
-        generate(&tc);
+        generate(&tc, &cfg);
         if (pwrite(pending_fd, &tc, sizeof(tc), 0) != sizeof(tc)) break;
         if (executions % cfg.checkpoint_every == 0 && fsync(pending_fd)) break;
         result_t r = execute(&tc);
         record_result(&tc, &r);
         created += r.created;
         locked += r.locked;
-        uint64_t key = feedback_key(&r);
+        race_runs += (tc.operation_mask & RACE_OPERATION) != 0;
+        race_completed += r.race_completed;
+        if (r.race_completed) race_modes[race_mode(&tc)]++;
+        uint64_t key = feedback_key(&tc, &r);
         if (!feedback_present(key) && corpus_count < MAX_CASES) {
             tc.feedback = key;
             surface_case_t *copy = malloc(sizeof(*copy));
             if (copy) {
                 *copy = tc;
-                if (save_case(&cfg, copy)) {
+                save_status_t saved = save_case(&cfg, copy, false);
+                if (saved == SAVE_NEW) {
                     corpus[corpus_count++] = copy;
                     feedback_add(key);
                     new_cases++;
-                } else free(copy);
+                } else {
+                    free(copy);
+                    if (saved == SAVE_EXISTS) feedback_add(key);
+                    else { save_error = true; executions++; break; }
+                }
             }
         }
         executions++;
@@ -570,9 +735,12 @@ int main(int argc, char **argv) {
     fsync(pending_fd); close(pending_fd);
     uint64_t elapsed = now_ms() - started;
     fprintf(stderr, "executions=%" PRIu64 " rate=%.1f/s created=%" PRIu64
-        " locked=%" PRIu64 " corpus=%u new=%" PRIu64 "\n",
+        " locked=%" PRIu64 " race_runs=%" PRIu64 " race_completed=%" PRIu64
+        " race_modes=%" PRIu64 ",%" PRIu64 ",%" PRIu64 " corpus=%u new=%" PRIu64 "\n",
         executions, elapsed ? (double)executions * 1000 / elapsed : 0,
-        created, locked, corpus_count, new_cases);
+        created, locked, race_runs, race_completed, race_modes[0], race_modes[1],
+        race_modes[2], corpus_count, new_cases);
+    if (save_error) fprintf(stderr, "failed to save corpus case\n");
     for (uint32_t i = 0; i < corpus_count; i++) free(corpus[i]);
-    return 0;
+    return save_error ? 1 : 0;
 }

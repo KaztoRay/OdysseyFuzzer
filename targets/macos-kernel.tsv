@@ -1,3 +1,4 @@
 # Apple-owned IOKit entry points observed on the dedicated macOS test Mac.
 IOHIDSystem	1	IOHIDSystem	iohid-selectors.txt
 IOSurfaceRoot	0	IOSurfaceRoot
+AppleM2ScalerCSCDriver	0	AppleM2ScalerCSCDriver	scaler-selectors.txt

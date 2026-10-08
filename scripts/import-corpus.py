@@ -15,7 +15,7 @@ import tarfile
 
 CASE_MAGIC = 0x4F445953
 CASE_NAME = re.compile(r"corpus/[0-9a-f]{16}\.case")
-MAX_FILES = 10000
+MAX_FILES = 50000
 MAX_ARCHIVE_SIZE = 64 * 1024 * 1024
 
 

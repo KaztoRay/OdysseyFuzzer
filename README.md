@@ -50,11 +50,26 @@ Use the structured IOSurface fuzzer to exercise its API paths. Explicit allocati
 
 Run multiple processes with `python3 scripts/surface-campaign.py --workers 2 --duration 300`. Workers keep separate pending inputs and share a corpus directory. At startup, older IOSurface cases that satisfy current size limits are replayed once to record whether they created a surface. Cases that succeeded are then selected more often for mutation. Older cases that exceed the new limits stay on disk but are skipped.
 
-A versioned snapshot of 3,696 IOSurface cases is stored in `seeds/` with a SHA-256 manifest. Import it into a new work directory to continue from the collected feedback. The importer verifies the bundled archive against the manifest. Existing identical cases are skipped, and conflicting files are never overwritten.
+Both `odyssey-surface fuzz` and `surface-campaign.py` accept `--race-percent 0-100`; the campaign runner passes it to each worker. The default is `0`, which leaves concurrent operations disabled. With `25`, roughly one quarter of generated cases request two threads to operate on the same successfully created surface. The three modes concurrently set, copy, and remove a property; increment, inspect, and decrement its use count; or create a Mach port, look up the surface, and deallocate the port. The selected mode is saved in the case, so `replay` runs it again, although thread timing can differ. A requested race may not complete if surface creation fails.
 
 ```sh
-python3 scripts/import-corpus.py --archive seeds/iosurface-2026-10-08.tar.gz \
+python3 scripts/surface-campaign.py --workers 2 --duration 300 \
+  --race-percent 25 --workdir runs/IOSurface-race
+./build/odyssey-surface replay --case runs/IOSurface-race/pending-surface-0.case
+```
+
+To resume IOSurface fuzzing, use the newer `seeds/iosurface-race-2026-10-08.tar.gz` snapshot. Its 13,298 cases passed structural validation and include concurrent-operation inputs. A read-only audit found zero duplicate nonzero feedback keys and zero filename conflicts; this describes corpus quality, not a vulnerability. The earlier `seeds/iosurface-2026-10-08.tar.gz` with 3,696 cases remains as a baseline. The importer checks the versioned archive against the SHA-256 manifest, skips identical files, and refuses conflicting files.
+
+```sh
+python3 scripts/import-corpus.py --archive seeds/iosurface-race-2026-10-08.tar.gz \
   --workdir runs/IOSurface-structured
+```
+
+Audit a corpus directory or snapshot without changing its cases. The report counts invalid cases, repeated feedback keys, identical files, and saved concurrent modes; counts alone do not establish a vulnerability.
+
+```sh
+python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
+  --archive seeds/iosurface-race-2026-10-08.tar.gz
 ```
 
 Use the campaign runner to rotate across clients. It maintains a separate corpus for each target; `--cycles 0` runs until stopped. The default target file contains Apple IOKit entry points observed on the dedicated test Mac.
@@ -64,6 +79,17 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
   --workers 2 --cycles 1
 ```
 
+`AppleM2ScalerCSCDriver` was added to the default targets only after an empty-input call to selector 11 returned success on that Mac. This result does not establish a vulnerability or show which kernel path was exercised.
+
+The generic IOKit fuzzer also accepts `--success-bias 0-100` (default `0`). When it mutates a corpus case, a nonzero value gives that percentage of seed selections to saved cases that were observed returning `KERN_SUCCESS` and fit the current input limits. If none qualify, it uses the ordinary corpus selection. This is an optional way to revisit observed successful inputs; neither a success nor an error return is evidence of a vulnerability.
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class AppleM2ScalerCSCDriver --name AppleM2ScalerCSCDriver --type 0 \
+  --selector-max 64 --selector-file targets/scaler-selectors.txt \
+  --success-bias 50 --duration 300 --workdir runs/AppleM2ScalerCSCDriver-0
+```
+
 Pass newline separated selector numbers in `--selector-file` to spend 90% of calls on those selectors while still exploring the full range. Input sizes favor common structure lengths. `profile --class CLASS --type N --selector-max 64` records empty-input results for one service and prints each selector before calling it. A return-code difference alone is not a validated security issue.
 
 To isolate a selector that may hang, run each call in its own process. The sweep stops and records the selector and PID if a timed-out process cannot be killed.
@@ -71,6 +97,12 @@ To isolate a selector that may hang, run each call in its own process. The sweep
 ```sh
 python3 scripts/profile-sweep.py --class IOHIDSystem --name IOHIDSystem \
   --type 1 --start 0 --end 64 --timeout 2 --output runs/iohid-profile.tsv
+```
+
+The [macOS 26A434 profile snapshot](profiles/macos-26A434/README.md) stores isolated selector results from the dedicated Mac. Summarize the TSV files to group unsupported calls, bad arguments, distinct return codes, and inconclusive outcomes for manual review. The summary does not confirm selector validity or a security issue.
+
+```sh
+python3 scripts/summarize-profiles.py profiles/macos-26A434/profile-*.tsv
 ```
 
 ## Collect panic reports

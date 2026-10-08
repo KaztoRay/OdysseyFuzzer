@@ -52,11 +52,26 @@ IOSurface의 구조화된 API 경로를 시험하려면 다음 명령을 사용�
 
 여러 프로세스로 실행하려면 `python3 scripts/surface-campaign.py --workers 2 --duration 300`을 사용합니다. 워커별 마지막 입력을 별도 파일에 남기고 코퍼스 디렉터리를 공유합니다. 이전 IOSurface 코퍼스 중 현재 크기 제한을 통과하는 입력은 시작 시 한 번 재실행해 성공 여부를 기록합니다. 이후에는 표면 생성에 성공한 입력을 변이의 출발점으로 더 자주 선택합니다. 크기 제한을 넘는 과거 입력은 삭제하지 않고 건너뜁니다.
 
-수집한 IOSurface 사례 3,696개를 버전이 있는 `seeds/` 스냅샷과 SHA-256 매니페스트로 보관합니다. 새 작업 디렉터리에 가져오면 이전 피드백을 이어서 사용할 수 있습니다. 가져오기 도구는 제공된 압축 파일을 매니페스트와 대조합니다. 같은 파일은 건너뛰고 내용이 충돌하는 파일은 덮어쓰지 않습니다.
+`odyssey-surface fuzz`와 `surface-campaign.py` 모두 `--race-percent 0-100`을 받으며, 캠페인 실행기는 이 값을 각 워커에 전달합니다. 기본값 `0`은 동시 작업을 사용하지 않습니다. `25`로 지정하면 생성 입력의 약 4분의 1에서 표면 생성에 성공한 경우 동일한 표면을 두 스레드가 동시에 조작합니다. 세 가지 모드는 속성 설정·복사·삭제, 사용 횟수 증가·상태 조회·감소, Mach 포트 생성·표면 조회·포트 해제입니다. 선택된 모드는 사례에 저장되므로 `replay`에서 다시 실행하지만, 스레드 실행 순서는 달라질 수 있습니다. 표면 생성에 실패하면 요청된 동시 작업도 완료되지 않습니다.
 
 ```sh
-python3 scripts/import-corpus.py --archive seeds/iosurface-2026-10-08.tar.gz \
+python3 scripts/surface-campaign.py --workers 2 --duration 300 \
+  --race-percent 25 --workdir runs/IOSurface-race
+./build/odyssey-surface replay --case runs/IOSurface-race/pending-surface-0.case
+```
+
+IOSurface 퍼징을 이어서 실행할 때는 새 `seeds/iosurface-race-2026-10-08.tar.gz` 스냅샷을 사용하세요. 동시 작업 입력을 포함한 사례 13,298개가 구조 검증을 통과했습니다. 읽기 전용 점검에서 0이 아닌 피드백 키의 중복과 파일명 충돌이 각각 0건이었으며, 이는 코퍼스 품질 지표이지 취약점 발견을 뜻하지 않습니다. 이전 `seeds/iosurface-2026-10-08.tar.gz`의 사례 3,696개는 기준 자료로 보존합니다. 가져오기 도구는 버전이 있는 압축 파일을 SHA-256 매니페스트와 대조하고, 동일 파일은 건너뛰며 충돌하는 파일은 덮어쓰지 않습니다.
+
+```sh
+python3 scripts/import-corpus.py --archive seeds/iosurface-race-2026-10-08.tar.gz \
   --workdir runs/IOSurface-structured
+```
+
+`scripts/audit-corpus.py`로 코퍼스 디렉터리나 스냅샷을 사례 변경 없이 점검할 수 있습니다. 무효 사례, 중복 피드백 키, 동일 파일, 저장된 동시 작업 모드를 집계합니다. 이 수치만으로 취약점이 확인되는 것은 아닙니다.
+
+```sh
+python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
+  --archive seeds/iosurface-race-2026-10-08.tar.gz
 ```
 
 여러 클라이언트를 순회하려면 캠페인 실행기를 사용합니다. 대상마다 별도 코퍼스를 유지하며, `--cycles 0`은 중단할 때까지 반복합니다. 기본 대상 파일은 테스트 Mac에서 관찰한 Apple IOKit 진입점으로 제한합니다.
@@ -66,6 +81,17 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
   --workers 2 --cycles 1
 ```
 
+`AppleM2ScalerCSCDriver`는 이 Mac에서 빈 입력으로 호출한 셀렉터 11이 성공을 반환한 뒤에만 기본 대상에 추가했습니다. 이 결과는 취약점이나 어떤 커널 경로를 실행했는지 입증하지 않습니다.
+
+범용 IOKit 퍼저도 `--success-bias 0-100` 옵션을 받으며 기본값은 `0`입니다. 코퍼스 입력을 변이 출발점으로 고를 때, 값을 지정하면 현재 입력 제한을 충족하고 실행 당시 `KERN_SUCCESS`를 반환한 저장 사례를 해당 비율로 우선 선택합니다. 해당 사례가 없으면 일반적인 코퍼스 선택을 사용합니다. 관찰된 성공 입력을 다시 탐색하는 선택 기능이며, 성공이나 오류 반환값만으로 취약점을 입증할 수는 없습니다.
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class AppleM2ScalerCSCDriver --name AppleM2ScalerCSCDriver --type 0 \
+  --selector-max 64 --selector-file targets/scaler-selectors.txt \
+  --success-bias 50 --duration 300 --workdir runs/AppleM2ScalerCSCDriver-0
+```
+
 `--selector-file`로 개행으로 구분된 셀렉터 번호를 주면 실행의 90%를 해당 번호에 집중하고 나머지는 전체 범위를 탐색합니다. 입력 길이는 흔한 구조체 크기를 우선 사용합니다. `profile --class CLASS --type N --selector-max 64`는 한 서비스의 빈 입력 호출 결과를 기록합니다. 각 호출 직전의 셀렉터를 표준 오류에 남기므로 호출이 멈춰도 마지막 시도를 확인할 수 있습니다. 프로파일 결과의 반환 코드 차이만으로 유효한 보안 취약점이라고 판단하지 않습니다.
 
 하나의 호출이 멈춰도 범위를 좁혀 확인하려면 각 셀렉터를 별도 프로세스에서 호출하는 실행기를 사용합니다. `--timeout`에 걸린 프로세스를 종료할 수 없는 경우 실행기를 중단하고 해당 셀렉터와 PID를 기록합니다.
@@ -73,6 +99,12 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
 ```sh
 python3 scripts/profile-sweep.py --class IOHIDSystem --name IOHIDSystem \
   --type 1 --start 0 --end 64 --timeout 2 --output runs/iohid-profile.tsv
+```
+
+[macOS 26A434 프로파일 스냅샷](profiles/macos-26A434/README.md)에 전용 Mac에서 분리 실행한 셀렉터 결과를 보관합니다. `scripts/summarize-profiles.py`는 TSV 파일의 미지원 호출, 잘못된 인수, 다른 반환 코드, 판단 불가 결과를 묶어 수동 검토를 돕습니다. 이 요약은 셀렉터의 유효성이나 보안 문제를 확정하지 않습니다.
+
+```sh
+python3 scripts/summarize-profiles.py profiles/macos-26A434/profile-*.tsv
 ```
 
 ## 패닉 리포트 수집

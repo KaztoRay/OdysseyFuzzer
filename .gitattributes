@@ -1,0 +1,2 @@
+# Profile TSV rows retain empty trailing columns from profile-sweep.py.
+profiles/**/*.tsv whitespace=-blank-at-eol

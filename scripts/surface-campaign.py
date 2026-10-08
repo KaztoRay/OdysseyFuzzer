@@ -16,8 +16,10 @@ def main() -> int:
     parser.add_argument("--duration", type=int, default=300)
     parser.add_argument("--workdir", type=Path, default=Path("runs/IOSurface-structured"))
     parser.add_argument("--checkpoint-every", type=int, default=1)
+    parser.add_argument("--race-percent", type=int, default=0)
     args = parser.parse_args()
-    if not (1 <= args.workers <= 64 and args.duration >= 1 and args.checkpoint_every >= 1):
+    if not (1 <= args.workers <= 64 and args.duration >= 1 and
+            args.checkpoint_every >= 1 and 0 <= args.race_percent <= 100):
         parser.error("invalid range")
     binary = args.binary.resolve()
     if not binary.is_file():
@@ -31,10 +33,16 @@ def main() -> int:
         for worker_id in range(args.workers):
             log = (args.workdir / f"worker-{worker_id}.log").open("a", encoding="utf-8")
             logs.append(log)
+            seed = (seed_base + worker_id) & ((1 << 64) - 1)
+            log.write(f"seed={seed} race_percent={args.race_percent} "
+                      f"checkpoint_every={args.checkpoint_every}\n")
+            log.flush()
+            os.fsync(log.fileno())
             command = [str(binary), "fuzz", "--worker-id", str(worker_id),
                        "--duration", str(args.duration), "--workdir", str(args.workdir),
                        "--checkpoint-every", str(args.checkpoint_every),
-                       "--seed", str((seed_base + worker_id) & ((1 << 64) - 1))]
+                       "--race-percent", str(args.race_percent),
+                       "--seed", str(seed)]
             procs.append(subprocess.Popen(command, stdout=log, stderr=log))
         deadline = started + args.duration + 15
         while any(proc.poll() is None for proc in procs):

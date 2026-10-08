@@ -50,11 +50,26 @@ IOSurface の構造化された API 経路は次のように試します。明�
 
 複数プロセスで実行するには `python3 scripts/surface-campaign.py --workers 2 --duration 300` を使用します。ワーカーは直前の入力を別々に保持し、コーパスのディレクトリを共有します。起動時には、現在のサイズ制限を満たす旧 IOSurface ケースを一度再実行して作成の成否を記録します。成功したケースは変異元としてより頻繁に選ばれます。新しい制限を超える旧ケースは削除せず、読み飛ばします。
 
-収集した 3,696 件の IOSurface ケースを、バージョン付きの `seeds/` スナップショットと SHA-256 マニフェストとして保存しています。新しい作業ディレクトリへ取り込むと、以前のフィードバックから続けられます。取り込みツールは同梱のアーカイブをマニフェストと照合します。同じケースは読み飛ばし、内容が衝突するファイルは上書きしません。
+`odyssey-surface fuzz` と `surface-campaign.py` はどちらも `--race-percent 0-100` を受け付け、キャンペーン実行器は各ワーカーに値を渡します。既定値の `0` では並行操作を行いません。`25` を指定すると、生成したケースの約 4 分の 1 で、作成に成功した同じサーフェスを 2 スレッドが同時に操作します。3 つのモードは、プロパティの設定・コピー・削除、使用回数の増加・状態確認・減少、Mach ポートの作成・サーフェスの検索・ポートの解放です。選択されたモードはケースに保存され、`replay` で再実行できますが、スレッドの実行順序は変わる場合があります。サーフェスを作成できなければ、指定された並行操作も完了しません。
 
 ```sh
-python3 scripts/import-corpus.py --archive seeds/iosurface-2026-10-08.tar.gz \
+python3 scripts/surface-campaign.py --workers 2 --duration 300 \
+  --race-percent 25 --workdir runs/IOSurface-race
+./build/odyssey-surface replay --case runs/IOSurface-race/pending-surface-0.case
+```
+
+IOSurface のファジングを続ける際は、新しい `seeds/iosurface-race-2026-10-08.tar.gz` スナップショットを使ってください。並行操作の入力を含む 13,298 件のケースが構造検証に合格しました。読み取り専用の検査では、ゼロ以外のフィードバックキーの重複とファイル名の衝突はそれぞれ 0 件でした。これはコーパスの品質に関する結果であり、脆弱性の発見を意味しません。以前の `seeds/iosurface-2026-10-08.tar.gz` の 3,696 件は基準資料として残しています。取り込みツールはバージョン付きアーカイブを SHA-256 マニフェストと照合し、同一ファイルは読み飛ばし、衝突するファイルは上書きしません。
+
+```sh
+python3 scripts/import-corpus.py --archive seeds/iosurface-race-2026-10-08.tar.gz \
   --workdir runs/IOSurface-structured
+```
+
+`scripts/audit-corpus.py` は、ケースを変更せずにコーパスのディレクトリやスナップショットを検査します。無効なケース、重複したフィードバックキー、同一のファイル、保存された並行操作モードを集計します。この件数だけでは脆弱性は確認できません。
+
+```sh
+python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
+  --archive seeds/iosurface-race-2026-10-08.tar.gz
 ```
 
 複数のクライアントを巡回するにはキャンペーン実行器を使います。対象ごとに別のコーパスを維持し、`--cycles 0` は停止するまで繰り返します。既定の対象ファイルには、専用テスト Mac で確認した Apple IOKit の入口だけを含めています。
@@ -64,6 +79,17 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
   --workers 2 --cycles 1
 ```
 
+`AppleM2ScalerCSCDriver` は、この Mac でセレクター 11 に空の入力を渡した呼び出しが成功を返した後で、既定の対象に追加しました。この結果は脆弱性や実行されたカーネル内の経路を証明するものではありません。
+
+汎用 IOKit ファザーも `--success-bias 0-100` を受け付け、既定値は `0` です。コーパスから変異元を選ぶ際、値を指定すると、現在の入力制限を満たし、実行時に `KERN_SUCCESS` を返した保存済みケースをその割合で優先します。該当するケースがなければ通常のコーパス選択を使います。観測済みの成功入力を再探索するための任意の機能であり、成功またはエラーの戻り値だけでは脆弱性を証明できません。
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class AppleM2ScalerCSCDriver --name AppleM2ScalerCSCDriver --type 0 \
+  --selector-max 64 --selector-file targets/scaler-selectors.txt \
+  --success-bias 50 --duration 300 --workdir runs/AppleM2ScalerCSCDriver-0
+```
+
 `--selector-file` にセレクター番号を 1 行ずつ指定すると、呼び出しの 90% をその番号に集中し、残りで全範囲を探索します。入力サイズは一般的な構造体の長さを優先します。`profile --class CLASS --type N --selector-max 64` は 1 つのサービスに対する空入力の結果を記録し、各呼び出しの直前にセレクターを表示します。戻りコードの違いだけでセキュリティ上の問題とは判断しません。
 
 停止し得るセレクターを切り分けるには、各呼び出しを別プロセスで実行します。タイムアウトしたプロセスを終了できない場合、実行器は停止し、そのセレクターと PID を記録します。
@@ -71,6 +97,12 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
 ```sh
 python3 scripts/profile-sweep.py --class IOHIDSystem --name IOHIDSystem \
   --type 1 --start 0 --end 64 --timeout 2 --output runs/iohid-profile.tsv
+```
+
+[macOS 26A434 のプロファイルスナップショット](profiles/macos-26A434/README.md)には、専用 Mac でセレクターを個別に実行した結果を保存しています。`scripts/summarize-profiles.py` は TSV ファイルから、未対応、引数エラー、異なる戻り値、判定不能の結果を分類し、人による確認を助けます。この要約でセレクターの有効性やセキュリティ上の問題が確定するわけではありません。
+
+```sh
+python3 scripts/summarize-profiles.py profiles/macos-26A434/profile-*.tsv
 ```
 
 ## パニックレポートの収集

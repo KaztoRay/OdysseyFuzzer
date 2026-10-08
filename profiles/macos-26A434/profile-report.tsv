@@ -1,0 +1,65 @@
+class	type	name	selector	status	return	out_scalars	out_bytes
+IOReportHub	0		0	non_unsupported	0xe00002c2	16	4096
+IOReportHub	0		1	non_unsupported	0xe00002c2	16	4096
+IOReportHub	0		2	non_unsupported	0xe00002c2	16	4096
+IOReportHub	0		3	non_unsupported	0xe00002c2	16	4096
+IOReportHub	0		4	non_unsupported	0xe00002c2	16	4096
+IOReportHub	0		5	non_unsupported	0xe00002c2	16	4096
+IOReportHub	0		6	unsupported			
+IOReportHub	0		7	unsupported			
+IOReportHub	0		8	unsupported			
+IOReportHub	0		9	unsupported			
+IOReportHub	0		10	unsupported			
+IOReportHub	0		11	unsupported			
+IOReportHub	0		12	unsupported			
+IOReportHub	0		13	unsupported			
+IOReportHub	0		14	unsupported			
+IOReportHub	0		15	unsupported			
+IOReportHub	0		16	unsupported			
+IOReportHub	0		17	unsupported			
+IOReportHub	0		18	unsupported			
+IOReportHub	0		19	unsupported			
+IOReportHub	0		20	unsupported			
+IOReportHub	0		21	unsupported			
+IOReportHub	0		22	unsupported			
+IOReportHub	0		23	unsupported			
+IOReportHub	0		24	unsupported			
+IOReportHub	0		25	unsupported			
+IOReportHub	0		26	unsupported			
+IOReportHub	0		27	unsupported			
+IOReportHub	0		28	unsupported			
+IOReportHub	0		29	unsupported			
+IOReportHub	0		30	unsupported			
+IOReportHub	0		31	unsupported			
+IOReportHub	0		32	unsupported			
+IOReportHub	0		33	unsupported			
+IOReportHub	0		34	unsupported			
+IOReportHub	0		35	unsupported			
+IOReportHub	0		36	unsupported			
+IOReportHub	0		37	unsupported			
+IOReportHub	0		38	unsupported			
+IOReportHub	0		39	unsupported			
+IOReportHub	0		40	unsupported			
+IOReportHub	0		41	unsupported			
+IOReportHub	0		42	unsupported			
+IOReportHub	0		43	unsupported			
+IOReportHub	0		44	unsupported			
+IOReportHub	0		45	unsupported			
+IOReportHub	0		46	unsupported			
+IOReportHub	0		47	unsupported			
+IOReportHub	0		48	unsupported			
+IOReportHub	0		49	unsupported			
+IOReportHub	0		50	unsupported			
+IOReportHub	0		51	unsupported			
+IOReportHub	0		52	unsupported			
+IOReportHub	0		53	unsupported			
+IOReportHub	0		54	unsupported			
+IOReportHub	0		55	unsupported			
+IOReportHub	0		56	unsupported			
+IOReportHub	0		57	unsupported			
+IOReportHub	0		58	unsupported			
+IOReportHub	0		59	unsupported			
+IOReportHub	0		60	unsupported			
+IOReportHub	0		61	unsupported			
+IOReportHub	0		62	unsupported			
+IOReportHub	0		63	unsupported			

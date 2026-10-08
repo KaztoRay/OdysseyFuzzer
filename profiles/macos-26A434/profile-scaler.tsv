@@ -1,0 +1,65 @@
+class	type	name	selector	status	return	out_scalars	out_bytes
+AppleM2ScalerCSCDriver	0		0	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		1	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		2	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		3	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		4	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		5	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		6	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		7	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		8	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		9	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		10	non_unsupported	0xe00002c2	16	4096
+AppleM2ScalerCSCDriver	0		11	non_unsupported	0x0	16	664
+AppleM2ScalerCSCDriver	0		12	unsupported			
+AppleM2ScalerCSCDriver	0		13	unsupported			
+AppleM2ScalerCSCDriver	0		14	unsupported			
+AppleM2ScalerCSCDriver	0		15	unsupported			
+AppleM2ScalerCSCDriver	0		16	unsupported			
+AppleM2ScalerCSCDriver	0		17	unsupported			
+AppleM2ScalerCSCDriver	0		18	unsupported			
+AppleM2ScalerCSCDriver	0		19	unsupported			
+AppleM2ScalerCSCDriver	0		20	unsupported			
+AppleM2ScalerCSCDriver	0		21	unsupported			
+AppleM2ScalerCSCDriver	0		22	unsupported			
+AppleM2ScalerCSCDriver	0		23	unsupported			
+AppleM2ScalerCSCDriver	0		24	unsupported			
+AppleM2ScalerCSCDriver	0		25	unsupported			
+AppleM2ScalerCSCDriver	0		26	unsupported			
+AppleM2ScalerCSCDriver	0		27	unsupported			
+AppleM2ScalerCSCDriver	0		28	unsupported			
+AppleM2ScalerCSCDriver	0		29	unsupported			
+AppleM2ScalerCSCDriver	0		30	unsupported			
+AppleM2ScalerCSCDriver	0		31	unsupported			
+AppleM2ScalerCSCDriver	0		32	unsupported			
+AppleM2ScalerCSCDriver	0		33	unsupported			
+AppleM2ScalerCSCDriver	0		34	unsupported			
+AppleM2ScalerCSCDriver	0		35	unsupported			
+AppleM2ScalerCSCDriver	0		36	unsupported			
+AppleM2ScalerCSCDriver	0		37	unsupported			
+AppleM2ScalerCSCDriver	0		38	unsupported			
+AppleM2ScalerCSCDriver	0		39	unsupported			
+AppleM2ScalerCSCDriver	0		40	unsupported			
+AppleM2ScalerCSCDriver	0		41	unsupported			
+AppleM2ScalerCSCDriver	0		42	unsupported			
+AppleM2ScalerCSCDriver	0		43	unsupported			
+AppleM2ScalerCSCDriver	0		44	unsupported			
+AppleM2ScalerCSCDriver	0		45	unsupported			
+AppleM2ScalerCSCDriver	0		46	unsupported			
+AppleM2ScalerCSCDriver	0		47	unsupported			
+AppleM2ScalerCSCDriver	0		48	unsupported			
+AppleM2ScalerCSCDriver	0		49	unsupported			
+AppleM2ScalerCSCDriver	0		50	unsupported			
+AppleM2ScalerCSCDriver	0		51	unsupported			
+AppleM2ScalerCSCDriver	0		52	unsupported			
+AppleM2ScalerCSCDriver	0		53	unsupported			
+AppleM2ScalerCSCDriver	0		54	unsupported			
+AppleM2ScalerCSCDriver	0		55	unsupported			
+AppleM2ScalerCSCDriver	0		56	unsupported			
+AppleM2ScalerCSCDriver	0		57	unsupported			
+AppleM2ScalerCSCDriver	0		58	unsupported			
+AppleM2ScalerCSCDriver	0		59	unsupported			
+AppleM2ScalerCSCDriver	0		60	unsupported			
+AppleM2ScalerCSCDriver	0		61	unsupported			
+AppleM2ScalerCSCDriver	0		62	unsupported			
+AppleM2ScalerCSCDriver	0		63	unsupported			
