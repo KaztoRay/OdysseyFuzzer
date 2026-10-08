@@ -48,6 +48,8 @@ def main() -> int:
     parser.add_argument("--cycles", type=int, default=1, help="0 repeats until interrupted")
     parser.add_argument("--root", type=Path, default=Path("runs/campaign"))
     parser.add_argument("--checkpoint-every", type=int, default=1)
+    parser.add_argument("--adaptive-selectors", action="store_true",
+                        help="give more calls to selectors with useful observed feedback")
     args = parser.parse_args()
     if not (args.targets or args.class_name or args.all):
         parser.error("select --targets, --class, or --all")
@@ -112,6 +114,8 @@ def main() -> int:
                 selector_file = targets[(cls, kind, name)]
                 if selector_file:
                     command.extend(["--selector-file", str(selector_file)])
+                if args.adaptive_selectors:
+                    command.append("--adaptive-selectors")
                 print(f"cycle={cycle} target={cls}/{kind}/{name} run={directory}", flush=True)
                 timed_out = False
                 with (directory / "campaign.log").open("x", encoding="utf-8") as log:

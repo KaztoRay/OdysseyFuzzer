@@ -110,7 +110,7 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
 
 원격 빌드와 자체 검사, 코퍼스 도구의 Python 검사 8개는 통과했습니다. 첫 1,000건 UNIX 소켓 스모크 검사 직후 전용 Mac이 응답하지 않아 해당 검사의 결과와 관련 패닉 여부는 조사 중입니다. 이를 성공한 스모크 검사나 취약점 증거로 해석하지 마세요.
 
-실험 단계의 Mach 포트 퍼저는 자기 태스크에 할당한 수신·전송 권한으로 상태 전이를 시험합니다. 단계별로 권한을 할당·삽입·해제·파괴·재생성하고, 크기를 제한한 인라인 또는 외부 메모리(OOL) 메시지를 보내고 받으며, 큐 한도를 설정하고 참조 수를 조회합니다. 포트 슬롯은 최대 8개이고, 사례는 256바이트에 최대 24단계입니다. 송수신 대기 시간은 0이며 사례마다 포트를 정리합니다. 다른 태스크의 포트에는 접근하지 않습니다. 전용 Mac이 오프라인이므로 이 새 퍼저도 아직 SSH에서 빌드하거나 테스트하지 못했습니다.
+실험 단계의 Mach 포트 퍼저는 자기 태스크에 할당한 수신·전송 권한으로 상태 전이를 시험합니다. 단계별로 권한을 할당·삽입·해제·파괴·재생성하고, 크기를 제한한 인라인 데이터, 외부 메모리(OOL), 포트 설명자 메시지를 보내고 받으며, 큐 한도를 설정하고 참조 수를 조회합니다. `--ool-ports`를 퍼징 실행에 추가하면 자기 태스크에서 만든 포트 이름을 최대 2개 담은 OOL 포트 배열 메시지도 생성합니다. 이 모드의 자체 검사는 `selftest --ool-ports`로 별도 실행하며, 대상이 배열을 거부하면 송수신 경로를 검증하지 못했다고 표시합니다. 재실행은 사례에 저장된 모드를 따릅니다. 포트 슬롯은 최대 8개이고, 사례는 256바이트에 최대 24단계입니다. 송수신 대기 시간은 0이며 사례마다 포트를 정리합니다. 다른 태스크의 포트에는 접근하지 않습니다. 전용 Mac이 오프라인이므로 새 v2 설명자 모드는 아직 SSH에서 빌드하거나 테스트하지 못했습니다.
 
 실행마다 새 작업 디렉터리를 사용하세요. 퍼저는 각 사례 실행 전에 `pending-machport-<PID>.case`를 쓰고 관찰 가능한 새 특징이 있는 사례를 `workdir/corpus/`에 보관합니다. 기본값 `--checkpoint-every 1`은 사례마다 직전 입력 파일을 디스크에 동기화합니다. 64 또는 256처럼 값을 높이면 처리량이 늘 수 있지만, 패닉으로 실행이 끊길 때 마지막 입력을 잃을 수 있습니다. 재실행 시 저장된 피드백과 새 피드백을 비교해 일치 여부를 출력합니다.
 
@@ -118,10 +118,12 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
 ./build/odyssey-machport fuzz --duration 60 --workdir runs/machport-first
 ./build/odyssey-machport fuzz --duration 60 --checkpoint-every 64 \
   --seed-corpus runs/machport-first/corpus --workdir runs/machport-next
+./build/odyssey-machport fuzz --duration 60 --ool-ports \
+  --workdir runs/machport-ool-ports
 ./build/odyssey-machport replay --case PATH --workdir runs/machport-replay
 ```
 
-저장된 스냅샷에서 재개하려면 `scripts/machport-corpus.py`로 새 작업 디렉터리에 가져온 뒤 해당 `corpus/`를 다음 실행의 읽기 전용 `--seed-corpus`로 지정합니다. 가져오기 도구는 256바이트 사례, 파일명, 피드백, 파일 충돌을 검증하고 `--expected-sha256`으로 알려진 압축 파일 해시도 확인할 수 있습니다. 새 스냅샷은 `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz`로 만듭니다. 아직 제공되는 Mach 포트 스냅샷은 없습니다.
+저장된 스냅샷에서 재개하려면 `scripts/machport-corpus.py`로 새 작업 디렉터리에 가져온 뒤 해당 `corpus/`를 다음 실행의 읽기 전용 `--seed-corpus`로 지정합니다. 가져오기 도구는 기존 v1과 새 v2의 256바이트 사례, 파일명, 피드백, 파일 충돌을 검증하고 `--expected-sha256`으로 알려진 압축 파일 해시도 확인할 수 있습니다. 기존 v1 사례의 재실행 동작과 해시는 그대로 유지합니다. 새 스냅샷은 `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz`로 만듭니다. 아직 제공되는 Mach 포트 스냅샷은 없습니다.
 
 ```sh
 python3 scripts/machport-corpus.py import --archive ARCHIVE.tar.gz \
@@ -192,7 +194,16 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
 
 전용 테스트 Mac이 오프라인 상태이므로 이 옵션의 원격 빌드와 검증은 아직 완료되지 않았습니다. 서로 다른 출력이나 반복 확인된 출력만으로 취약점을 입증할 수는 없습니다.
 
-`--selector-file`로 개행으로 구분된 셀렉터 번호를 주면 실행의 90%를 해당 번호에 집중하고 나머지는 전체 범위를 탐색합니다. 입력 길이는 흔한 구조체 크기를 우선 사용합니다. `profile --class CLASS --type N --selector-max 64`는 한 서비스의 빈 입력 호출 결과를 기록합니다. 각 호출 직전의 셀렉터를 표준 오류에 남기므로 호출이 멈춰도 마지막 시도를 확인할 수 있습니다. 프로파일 결과의 반환 코드 차이만으로 유효한 보안 취약점이라고 판단하지 않습니다.
+### 적응형 셀렉터 선택
+
+범용 IOKit 퍼저에 `--adaptive-selectors`를 지정하면 성공 호출이나 새로운 상태·확인된 출력 피드백을 낸 셀렉터에 더 많은 호출을 배분합니다. 시작할 때 기존 코퍼스 결과를 읽고 실행 중 셀렉터별 통계를 제한된 범위에서 갱신합니다. 각 워커의 최종 입력 다섯 개 중 하나는 설정된 전체 셀렉터 범위에서 균등하게 골라, 셀렉터 파일 밖도 계속 탐색합니다. 옵션을 지정하지 않은 기본 선택 방식은 유지됩니다. `scripts/campaign.py`도 같은 옵션을 각 대상 실행에 전달합니다. 이 변경은 소스만 작성했으며 전용 Mac에서 빌드, 성능 측정, 실행 검증을 아직 하지 않았습니다.
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv \
+  --per-target-seconds 60 --workers 2 --cycles 1 --adaptive-selectors
+```
+
+적응형 선택을 끈 상태에서 `--selector-file`로 개행으로 구분된 셀렉터 번호를 주면 실행의 90%를 해당 번호에 집중하고 나머지는 전체 범위를 탐색합니다. 입력 길이는 흔한 구조체 크기를 우선 사용합니다. `profile --class CLASS --type N --selector-max 64`는 한 서비스의 빈 입력 호출 결과를 기록합니다. 각 호출 직전의 셀렉터를 표준 오류에 남기므로 호출이 멈춰도 마지막 시도를 확인할 수 있습니다. 프로파일 결과의 반환 코드 차이만으로 유효한 보안 취약점이라고 판단하지 않습니다.
 
 하나의 호출이 멈춰도 범위를 좁혀 확인하려면 각 셀렉터를 별도 프로세스에서 호출하는 실행기를 사용합니다. `--timeout`에 걸린 프로세스를 종료할 수 없는 경우 실행기를 중단하고 해당 셀렉터와 PID를 기록합니다.
 

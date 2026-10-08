@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Export and import validated, deterministic Mach port corpus snapshots.
 
-The binary layout mirrors machport_case_t in src/machport.c. Import never calls
-tarfile.extract(), never overwrites an existing case, and checks the whole
-archive and destination corpus for conflicts before writing any case.
+The v1 and v2 binary layouts mirror machport_case_t in src/machport.c. Import
+never calls tarfile.extract(), never overwrites an existing case, and checks
+the whole archive and destination corpus for conflicts before writing a case.
 """
 
 from __future__ import annotations
@@ -22,7 +22,8 @@ import tempfile
 
 
 MAGIC = 0x4F445950
-VERSION = 1
+VERSION = 2
+LEGACY_VERSION = 1
 CASE_SIZE = 256
 MAX_STEPS = 24
 MAX_CASES = 32768
@@ -34,6 +35,8 @@ MASK64 = (1 << 64) - 1
 RESULT_OFFSET = 24 + MAX_STEPS * 8
 RESULT_MASKS = (0xFF, 0xFF, 0xFFF, 0xFFF, 0xFFFF,
                 0xFFFF, 0x3F, 0x3FF, 0x7FFFFFF, 0x7FF)
+V2_RESULT_MASKS = (*RESULT_MASKS[:-1], 0x7FFFF)
+V2_DOMAIN = 0x6D616368706F7274
 
 
 def mix(value: int) -> int:
@@ -42,8 +45,13 @@ def mix(value: int) -> int:
     return value ^ (value >> 31)
 
 
-def input_hash(data: bytes, step_count: int) -> int:
+def input_hash(data: bytes, step_count: int,
+               version: int = LEGACY_VERSION) -> int:
     key = mix(step_count)
+    if version == VERSION:
+        key = mix(key ^ V2_DOMAIN)
+    elif version != LEGACY_VERSION:
+        raise ValueError(f"unsupported case version: {version}")
     for index in range(step_count):
         action, target, other, option, value = struct.unpack_from(
             "<4BI", data, 24 + index * 8)
@@ -53,8 +61,13 @@ def input_hash(data: bytes, step_count: int) -> int:
     return key or 1
 
 
-def feedback_hash(result: tuple[int, ...]) -> int:
+def feedback_hash(result: tuple[int, ...],
+                  version: int = LEGACY_VERSION) -> int:
     key = 0x9AC5A52ED52B2471
+    if version == VERSION:
+        key = mix(key ^ V2_DOMAIN)
+    elif version != LEGACY_VERSION:
+        raise ValueError(f"unsupported case version: {version}")
     for feature in result:
         key = mix(key ^ feature)
     return key or 1
@@ -67,20 +80,25 @@ def validate_case(name: str, data: bytes) -> int:
     if len(data) != CASE_SIZE:
         raise ValueError(f"invalid case size: {name}")
     magic, version, step_count, reserved, feedback = struct.unpack_from("<4IQ", data)
-    if magic != MAGIC or version != VERSION or reserved != 0 or \
+    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or reserved != 0 or \
             not 1 <= step_count <= MAX_STEPS or feedback == 0:
         raise ValueError(f"invalid case header: {name}")
     for index in range(step_count):
-        if data[24 + index * 8] >= 9:
+        action, _, _, option, _ = struct.unpack_from(
+            "<4BI", data, 24 + index * 8)
+        if action >= 9:
             raise ValueError(f"invalid action in case: {name}")
+        if version == VERSION and action == 2 and option & ~0x1F:
+            raise ValueError(f"invalid v2 send option: {name}")
     if any(data[24 + step_count * 8:RESULT_OFFSET]):
         raise ValueError(f"nonzero unused step bytes: {name}")
     result = struct.unpack_from("<10I", data, RESULT_OFFSET)
-    if any(value & ~mask for value, mask in zip(result, RESULT_MASKS)):
+    masks = V2_RESULT_MASKS if version == VERSION else RESULT_MASKS
+    if any(value & ~mask for value, mask in zip(result, masks)):
         raise ValueError(f"invalid result bounds: {name}")
-    if feedback != feedback_hash(result):
+    if feedback != feedback_hash(result, version):
         raise ValueError(f"feedback does not match results: {name}")
-    if int(name[:16], 16) != input_hash(data, step_count):
+    if int(name[:16], 16) != input_hash(data, step_count, version):
         raise ValueError(f"filename does not match input: {name}")
     return feedback
 

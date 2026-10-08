@@ -23,15 +23,17 @@ SPEC.loader.exec_module(corpus_tool)
 
 
 def make_case(steps: list[tuple[int, int, int, int, int]],
-              result: tuple[int, ...]) -> tuple[str, bytes]:
+              result: tuple[int, ...], *,
+              version: int = corpus_tool.LEGACY_VERSION) -> tuple[str, bytes]:
     data = bytearray(corpus_tool.CASE_SIZE)
-    struct.pack_into("<4IQ", data, 0, corpus_tool.MAGIC, corpus_tool.VERSION,
+    struct.pack_into("<4IQ", data, 0, corpus_tool.MAGIC, version,
                      len(steps), 0, 0)
     for index, step in enumerate(steps):
         struct.pack_into("<4BI", data, 24 + index * 8, *step)
     struct.pack_into("<10I", data, corpus_tool.RESULT_OFFSET, *result)
-    struct.pack_into("<Q", data, 16, corpus_tool.feedback_hash(result))
-    name = f"{corpus_tool.input_hash(data, len(steps)):016x}.case"
+    struct.pack_into("<Q", data, 16,
+                     corpus_tool.feedback_hash(result, version))
+    name = f"{corpus_tool.input_hash(data, len(steps), version):016x}.case"
     return name, bytes(data)
 
 
@@ -56,15 +58,73 @@ class MachPortCorpusTests(unittest.TestCase):
                            (8, 0, 0, 0, 0)]
 
     def test_layout_and_validation(self) -> None:
-        name, data = make_case(self.user_steps, self.user_result)
-        self.assertEqual(corpus_tool.validate_case(name, data),
+        for version in (corpus_tool.LEGACY_VERSION, corpus_tool.VERSION):
+            with self.subTest(version=version):
+                name, data = make_case(self.user_steps, self.user_result,
+                                       version=version)
+                self.assertEqual(corpus_tool.validate_case(name, data),
+                                 corpus_tool.feedback_hash(self.user_result,
+                                                           version))
+                self.assertEqual(len(data), 256)
+
+    def test_v2_domain_separates_legacy_filename_and_feedback(self) -> None:
+        legacy_name, legacy_data = make_case(self.user_steps, self.user_result)
+        v2_name, v2_data = make_case(self.user_steps, self.user_result,
+                                     version=corpus_tool.VERSION)
+        self.assertNotEqual(legacy_name, v2_name)
+        self.assertNotEqual(legacy_data[16:24], v2_data[16:24])
+        self.assertEqual(corpus_tool.validate_case(legacy_name, legacy_data),
                          corpus_tool.feedback_hash(self.user_result))
-        self.assertEqual(len(data), 256)
+        self.assertEqual(corpus_tool.validate_case(v2_name, v2_data),
+                         corpus_tool.feedback_hash(self.user_result,
+                                                   corpus_tool.VERSION))
+        broad_option_name, broad_option_data = make_case(
+            [(2, 0, 16, 0x80, 123)], self.user_result)
+        self.assertEqual(corpus_tool.validate_case(broad_option_name,
+                                                   broad_option_data),
+                         corpus_tool.feedback_hash(self.user_result))
+
+    def test_v2_rejects_wrong_version_hash_send_mask_and_trait_mask(self) -> None:
+        steps = [(2, 0, 16, 0x1F, 0x120000),
+                 (3, 0, 3, 0, 0)]
+        result = (*self.user_result[:-1], 1 << 18)
+        name, data = make_case(steps, result, version=corpus_tool.VERSION)
+        self.assertEqual(corpus_tool.validate_case(name, data),
+                         corpus_tool.feedback_hash(result,
+                                                   corpus_tool.VERSION))
+        legacy_name = f"{corpus_tool.input_hash(data, len(steps)):016x}.case"
+        with self.assertRaisesRegex(ValueError, "filename does not match"):
+            corpus_tool.validate_case(legacy_name, data)
+        bad_feedback = bytearray(data)
+        struct.pack_into("<Q", bad_feedback, 16,
+                         corpus_tool.feedback_hash(result))
+        with self.assertRaisesRegex(ValueError, "feedback does not match"):
+            corpus_tool.validate_case(name, bytes(bad_feedback))
+        bad_version = bytearray(data)
+        struct.pack_into("<I", bad_version, 4, 3)
+        with self.assertRaisesRegex(ValueError, "invalid case header"):
+            corpus_tool.validate_case(name, bytes(bad_version))
+        for option in (0x20, 0x40, 0x80, 0xFF):
+            with self.subTest(option=option):
+                bad_name, bad_data = make_case(
+                    [(2, 0, 16, option, 0), (3, 0, 3, 0, 0)],
+                    self.user_result, version=corpus_tool.VERSION)
+                with self.assertRaisesRegex(ValueError,
+                                            "invalid v2 send option"):
+                    corpus_tool.validate_case(bad_name, bad_data)
+        for version, trait in ((corpus_tool.LEGACY_VERSION, 1 << 11),
+                               (corpus_tool.VERSION, 1 << 19)):
+            with self.subTest(version=version, trait=trait):
+                bad_name, bad_data = make_case(
+                    self.user_steps, (*self.user_result[:-1], trait),
+                    version=version)
+                with self.assertRaisesRegex(ValueError, "invalid result bounds"):
+                    corpus_tool.validate_case(bad_name, bad_data)
 
     def test_rejects_invalid_header_action_name_and_feedback(self) -> None:
         name, data = make_case(self.user_steps, self.user_result)
         for offset, value, reason in ((0, 0, "invalid case header"),
-                                      (4, 2, "invalid case header"),
+                                      (4, 3, "invalid case header"),
                                       (12, 1, "invalid case header")):
             with self.subTest(offset=offset):
                 changed = bytearray(data)
@@ -131,6 +191,32 @@ class MachPortCorpusTests(unittest.TestCase):
         self.assertEqual(corpus_tool.import_snapshot(archive_a, destination, digest),
                          (0, 2, digest))
         self.assertEqual(len(list((destination / "corpus").glob("*.case"))), 2)
+
+    def test_mixed_version_export_and_import_keep_both_namespaces(self) -> None:
+        legacy = make_case(self.user_steps, self.user_result)
+        v2 = make_case(self.user_steps, self.user_result,
+                       version=corpus_tool.VERSION)
+        v2_duplicate = make_case(
+            self.user_steps + [(8, 0, 0, 0, 0)], self.user_result,
+            version=corpus_tool.VERSION)
+        for name, data in (legacy, v2, v2_duplicate):
+            (self.source / name).write_bytes(data)
+        first_archive = self.root / "mixed-a.tar.gz"
+        second_archive = self.root / "mixed-b.tar.gz"
+        count, dropped, digest = corpus_tool.export_snapshot(
+            self.source, first_archive)
+        self.assertEqual((count, dropped), (2, 1))
+        self.assertEqual(corpus_tool.export_snapshot(
+            self.source, second_archive), (count, dropped, digest))
+        self.assertEqual(first_archive.read_bytes(), second_archive.read_bytes())
+        workdir = self.root / "mixed-run"
+        self.assertEqual(corpus_tool.import_snapshot(
+            first_archive, workdir, digest), (2, 0, digest))
+        self.assertEqual(corpus_tool.import_snapshot(
+            first_archive, workdir, digest), (0, 2, digest))
+        self.assertIn(legacy[0], {path.name for path in
+                                   (workdir / "corpus").glob("*.case")})
+        self.assertEqual(len(list((workdir / "corpus").glob("*.case"))), 2)
 
     def test_import_preflights_conflicting_existing_file(self) -> None:
         first_name, first_data = make_case(self.user_steps, self.user_result)

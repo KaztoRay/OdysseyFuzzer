@@ -108,7 +108,7 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
 
 The remote build, self-test, and eight corpus helper tests passed. The dedicated Mac became unresponsive immediately after the first 1,000-case UNIX socket smoke attempt, so its outcome and any associated panic remain under investigation. Do not treat that attempt as a successful smoke run or as evidence of a vulnerability.
 
-The experimental Mach port fuzzer exercises a state machine using receive and send rights allocated in its own task. Its steps allocate, insert, deallocate, destroy, and recreate rights; send and receive bounded inline or out-of-line (OOL) messages; set queue limits; and query reference counts. It uses up to eight port slots and a 256-byte case with at most 24 steps. Send and receive calls have zero timeout, and each case cleans up its ports. It does not address ports in another task. This new fuzzer has not yet been built or tested over SSH because the dedicated Mac is offline.
+The experimental Mach port fuzzer exercises a state machine using receive and send rights allocated in its own task. Its steps allocate, insert, deallocate, destroy, and recreate rights; send and receive bounded inline, out-of-line (OOL) memory, or port descriptor messages; set queue limits; and query reference counts. Add `--ool-ports` to a fuzz run to generate OOL port-array messages with at most two task-owned names. This mode has its own opt-in self-test (`selftest --ool-ports`); if the target rejects the array, the test reports that its send and receive path remains unvalidated. Replay follows the mode saved in a case. It uses up to eight port slots and a 256-byte case with at most 24 steps. Send and receive calls have zero timeout, and each case cleans up its ports. It does not address ports in another task. The new v2 descriptor modes have not yet been built or tested over SSH because the dedicated Mac is offline.
 
 Use a fresh work directory for each run. The fuzzer writes `pending-machport-<PID>.case` before executing a case and retains cases with new observable features in `workdir/corpus/`. `--checkpoint-every 1` (the default) synchronizes that pending file before every case; larger values such as 64 or 256 may improve throughput but can lose the last input if a panic interrupts the run. Replay compares stored and new feedback and prints whether they match.
 
@@ -116,10 +116,12 @@ Use a fresh work directory for each run. The fuzzer writes `pending-machport-<PI
 ./build/odyssey-machport fuzz --duration 60 --workdir runs/machport-first
 ./build/odyssey-machport fuzz --duration 60 --checkpoint-every 64 \
   --seed-corpus runs/machport-first/corpus --workdir runs/machport-next
+./build/odyssey-machport fuzz --duration 60 --ool-ports \
+  --workdir runs/machport-ool-ports
 ./build/odyssey-machport replay --case PATH --workdir runs/machport-replay
 ```
 
-To resume from a saved snapshot, import it into a new work directory with `scripts/machport-corpus.py`, then pass that directory's `corpus/` as the read-only `--seed-corpus` for the next run. The importer validates the 256-byte cases, filenames, feedback, and conflicts; `--expected-sha256` can verify a known archive digest. Export a snapshot with `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz`. No Mach port snapshot is supplied yet.
+To resume from a saved snapshot, import it into a new work directory with `scripts/machport-corpus.py`, then pass that directory's `corpus/` as the read-only `--seed-corpus` for the next run. The importer validates both legacy v1 and new v2 256-byte cases, filenames, feedback, and conflicts; `--expected-sha256` can verify a known archive digest. Existing v1 cases retain their original replay behavior and hashes. Export a snapshot with `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz`. No Mach port snapshot is supplied yet.
 
 ```sh
 python3 scripts/machport-corpus.py import --archive ARCHIVE.tar.gz \
@@ -190,7 +192,16 @@ The generic IOKit fuzzer can opt in to output content feedback for one selector 
 
 The dedicated test Mac is offline, so this option still awaits remote build and validation. A distinct or confirmed output is an observation, not evidence of a vulnerability.
 
-Pass newline separated selector numbers in `--selector-file` to spend 90% of calls on those selectors while still exploring the full range. Input sizes favor common structure lengths. `profile --class CLASS --type N --selector-max 64` records empty-input results for one service and prints each selector before calling it. A return-code difference alone is not a validated security issue.
+### Adaptive selector scheduling
+
+Add `--adaptive-selectors` to the generic IOKit fuzzer to spend more calls on selectors that have produced successful calls or new status or confirmed output feedback. It reads existing corpus results at startup and updates bounded per-selector statistics as it runs. Every fifth final input from each worker selects uniformly across the full configured selector range, so selectors outside a supplied selector file remain in the search. The default selection behavior is unchanged when the flag is absent. The flag is also accepted by `scripts/campaign.py` and forwarded to each target run. This source-only change has not yet been built, benchmarked, or validated on the dedicated Mac.
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv \
+  --per-target-seconds 60 --workers 2 --cycles 1 --adaptive-selectors
+```
+
+Without adaptive scheduling, pass newline separated selector numbers in `--selector-file` to spend 90% of calls on those selectors while still exploring the full range. Input sizes favor common structure lengths. `profile --class CLASS --type N --selector-max 64` records empty-input results for one service and prints each selector before calling it. A return-code difference alone is not a validated security issue.
 
 To isolate a selector that may hang, run each call in its own process. The sweep stops and records the selector and PID if a timed-out process cannot be killed.
 

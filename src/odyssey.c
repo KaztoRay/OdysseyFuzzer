@@ -33,6 +33,9 @@
 #define DEFAULT_CONTENT_FEEDBACK_PROBES 4096U
 #define DEFAULT_CONTENT_FEEDBACK_BYTES 1024U
 #define CONTENT_FEEDBACK_MAX_ATTEMPTS 3U
+#define ADAPTIVE_STAT_CAP 1000000U
+#define ADAPTIVE_UNIFORM_PERIOD 5U
+#define ADAPTIVE_CANDIDATES 4U
 
 typedef struct {
     uint32_t magic, version, selector, scalar_count, byte_count;
@@ -49,9 +52,13 @@ typedef struct {
     uint32_t checkpoint_every, type_max, success_bias;
     uint32_t output_feedback_selector, output_feedback_bytes;
     uint32_t output_feedback_limit, output_feedback_probes;
-    bool output_feedback_enabled;
+    bool output_feedback_enabled, adaptive_selectors;
     uint64_t duration, iterations, seed;
 } config_t;
+
+typedef struct {
+    uint32_t attempts, successes, new_status, new_content;
+} selector_stats_t;
 
 typedef struct {
     config_t cfg;
@@ -64,15 +71,21 @@ typedef struct {
     uint32_t content_count, content_checks;
     uint64_t content_discoveries, content_save_errors;
     uint32_t active_selectors[MAX_ACTIVE_SELECTORS], active_count;
+    selector_stats_t *selector_stats;
     pthread_mutex_t lock;
     volatile sig_atomic_t stop;
     uint64_t executions, discoveries, errors, success_seed_uses;
     uint64_t successes, unsupported, bad_arguments, other_returns;
     uint64_t confirmation_calls, unstable_content;
+    uint64_t adaptive_uniform_calls, adaptive_guided_calls;
     struct timespec started;
 } state_t;
 
-typedef struct { state_t *state; uint32_t id; uint64_t rng; } worker_t;
+typedef struct {
+    state_t *state;
+    uint32_t id;
+    uint64_t rng, scheduled_cases;
+} worker_t;
 
 typedef struct {
     kern_return_t kr;
@@ -97,6 +110,77 @@ static uint32_t rnd(worker_t *w, uint32_t n) {
     return n ? (uint32_t)(rand64(w) % n) : 0;
 }
 
+/* Updates happen under the corpus lock (or before workers start); scheduler
+ * reads are atomic because mutation can choose a selector outside that lock. */
+static void bounded_stat_add(uint32_t *field, uint32_t amount) {
+    uint32_t old = __atomic_load_n(field, __ATOMIC_RELAXED);
+    uint32_t next = old >= ADAPTIVE_STAT_CAP || amount >= ADAPTIVE_STAT_CAP - old ?
+        ADAPTIVE_STAT_CAP : old + amount;
+    __atomic_store_n(field, next, __ATOMIC_RELAXED);
+}
+
+static selector_stats_t selector_snapshot(const state_t *s, uint32_t selector) {
+    const selector_stats_t *stats = &s->selector_stats[selector];
+    return (selector_stats_t){
+        .attempts = __atomic_load_n(&stats->attempts, __ATOMIC_RELAXED),
+        .successes = __atomic_load_n(&stats->successes, __ATOMIC_RELAXED),
+        .new_status = __atomic_load_n(&stats->new_status, __ATOMIC_RELAXED),
+        .new_content = __atomic_load_n(&stats->new_content, __ATOMIC_RELAXED)
+    };
+}
+
+/* Success is a reachability signal, not a repeatable reward. Novel feedback
+ * earns more than a success already seen, and its value decays with attempts. */
+static uint64_t selector_score(const selector_stats_t *stats) {
+    uint64_t feedback = (uint64_t)stats->new_status * 4096U +
+        (uint64_t)stats->new_content * 8192U;
+    return feedback / ((uint64_t)stats->attempts + 16U) +
+        256U / ((uint64_t)stats->attempts + 4U) +
+        (stats->successes ? 16U : 0U);
+}
+
+static bool rewardable_status(kern_return_t kr) {
+    return kr != kIOReturnUnsupported;
+}
+
+/* Pure selection step: ties keep the first sampled candidate. */
+static uint32_t best_scored_selector(const uint32_t *candidates,
+                                     const selector_stats_t *stats,
+                                     uint32_t count) {
+    uint32_t best = 0;
+    uint64_t score = selector_score(&stats[0]);
+    for (uint32_t i = 1; i < count; i++) {
+        uint64_t candidate_score = selector_score(&stats[i]);
+        if (candidate_score > score) { best = i; score = candidate_score; }
+    }
+    return candidates[best];
+}
+
+static bool scheduler_policy_selftest(void) {
+    selector_stats_t repeated = {.attempts=40, .successes=100};
+    selector_stats_t first_success = {.attempts=40, .successes=1};
+    selector_stats_t new_status = {.attempts=40, .successes=1, .new_status=1};
+    selector_stats_t new_content = {.attempts=40, .successes=1, .new_content=1};
+    selector_stats_t cold = {0};
+    selector_stats_t stale = {.attempts=80};
+    selector_stats_t stale_novel = {.attempts=1000, .successes=1, .new_status=1};
+    if (selector_score(&repeated) != selector_score(&first_success) ||
+        selector_score(&new_status) <= selector_score(&repeated) ||
+        selector_score(&new_status) <= selector_score(&cold) ||
+        selector_score(&new_content) <= selector_score(&new_status) ||
+        selector_score(&cold) <= selector_score(&stale) ||
+        selector_score(&stale_novel) >= selector_score(&cold) ||
+        rewardable_status(kIOReturnUnsupported) ||
+        !rewardable_status(KERN_SUCCESS) ||
+        !rewardable_status(kIOReturnBadArgument)) return false;
+    const uint32_t candidates[] = {3, 5, 7, 9};
+    const selector_stats_t scores[] = {repeated, new_status, new_content, stale};
+    if (best_scored_selector(candidates, scores, 4) != 7) return false;
+    const selector_stats_t tied[] = {first_success, repeated};
+    const uint32_t tied_candidates[] = {11, 12};
+    return best_scored_selector(tied_candidates, tied, 2) == 11;
+}
+
 static uint64_t elapsed_ms(const struct timespec *start) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -118,6 +202,7 @@ static void usage(FILE *out) {
         "  --max-bytes N, --max-scalars N, --seed N, --selector-file PATH,\n"
         "  --checkpoint-every N (1=durable, larger=faster), --type-max N,\n"
         "  --success-bias 0-100 (default 0; successful corpus selection chance),\n"
+        "  --adaptive-selectors (opt-in; adaptive feedback scheduling with full-range exploration),\n"
         "  --output-feedback-selector N (opt-in), --output-feedback-bytes N (default 1024),\n"
         "  --output-feedback-limit N (default 512), --output-feedback-probes N (default 4096)\n");
 }
@@ -295,6 +380,22 @@ static bool append_case(state_t *s, const testcase_t *tc, bool result_observed) 
     return true;
 }
 
+static void seed_selector_stats(state_t *s, const testcase_t *tc,
+                                bool result_observed) {
+    if (!s->cfg.adaptive_selectors || !s->selector_stats || !result_observed ||
+        tc->selector >= s->cfg.selector_max) return;
+    selector_stats_t *stats = &s->selector_stats[tc->selector];
+    /* Historical attempt totals are unavailable; eight calls per retained
+     * case gives the known feedback a useful but finite starting weight. */
+    bounded_stat_add(&stats->attempts, 8);
+    if (tc->result_code == KERN_SUCCESS)
+        bounded_stat_add(&stats->successes, 1);
+    if (is_content_case(tc))
+        bounded_stat_add(&stats->new_content, 1);
+    else if (rewardable_status((kern_return_t)tc->result_code))
+        bounded_stat_add(&stats->new_status, 1);
+}
+
 static bool case_filename_key(const char *name, uint64_t *key, bool *content_name) {
     size_t length = strlen(name);
     bool content = length == 22 && name[0] == 'c';
@@ -338,6 +439,7 @@ static void load_corpus(state_t *s) {
         if (append_case(s, &tc, result_observed)) {
             seen_add(table, tc.feedback);
             if (is_content_case(&tc)) s->content_count++;
+            seed_selector_stats(s, &tc, result_observed);
         }
     }
     closedir(dir);
@@ -469,13 +571,37 @@ static const uint64_t boundaries[] = {
     0xffff, 0x10000, 0xffffffff, UINT64_MAX, UINT64_MAX - 1
 };
 
-static uint32_t choose_selector(worker_t *w) {
+static uint32_t selector_candidate(worker_t *w) {
     state_t *s = w->state;
-    if (s->cfg.output_feedback_enabled && rnd(w, 4) == 0)
-        return s->cfg.output_feedback_selector;
     if (s->active_count && rnd(w, 10) != 0)
         return s->active_selectors[rnd(w, s->active_count)];
     return rnd(w, s->cfg.selector_max);
+}
+
+static uint32_t choose_selector_with_preference(worker_t *w, uint32_t preferred,
+                                                 bool use_preferred) {
+    state_t *s = w->state;
+    /* The adaptive path reserves one fifth of final inputs for uniform
+     * exploration, so 5/16 of its guided inputs keeps the output selector's
+     * original one-quarter forced share of final inputs. */
+    if (s->cfg.output_feedback_enabled &&
+        (s->cfg.adaptive_selectors ? rnd(w, 16) < 5 : rnd(w, 4) == 0))
+        return s->cfg.output_feedback_selector;
+    if (!s->cfg.adaptive_selectors || !s->selector_stats)
+        return selector_candidate(w);
+    uint32_t candidates[ADAPTIVE_CANDIDATES];
+    selector_stats_t snapshots[ADAPTIVE_CANDIDATES];
+    for (uint32_t i = 0; i < ADAPTIVE_CANDIDATES; i++) {
+        uint32_t candidate = i == 0 && use_preferred &&
+            preferred < s->cfg.selector_max ? preferred : selector_candidate(w);
+        candidates[i] = candidate;
+        snapshots[i] = selector_snapshot(s, candidate);
+    }
+    return best_scored_selector(candidates, snapshots, ADAPTIVE_CANDIDATES);
+}
+
+static uint32_t choose_selector(worker_t *w) {
+    return choose_selector_with_preference(w, 0, false);
 }
 
 static uint32_t choose_byte_count(worker_t *w) {
@@ -573,6 +699,18 @@ static void mutate(worker_t *w, testcase_t *tc) {
         } break;
         }
     }
+    if (s->cfg.adaptive_selectors) {
+        w->scheduled_cases++;
+        if (w->scheduled_cases % ADAPTIVE_UNIFORM_PERIOD == 0) {
+            /* Applied last so one in five final test inputs explores the
+             * whole configured selector range, even with a biased corpus. */
+            tc->selector = rnd(w, s->cfg.selector_max);
+            __sync_fetch_and_add(&s->adaptive_uniform_calls, 1);
+        } else {
+            tc->selector = choose_selector_with_preference(w, tc->selector, true);
+            __sync_fetch_and_add(&s->adaptive_guided_calls, 1);
+        }
+    }
 }
 
 static uint64_t feedback_key(const testcase_t *tc, kern_return_t kr,
@@ -650,13 +788,24 @@ static void record_status_feedback(worker_t *w, testcase_t *tc, const response_t
         response->scalar_count, response->byte_count);
     tc->reserved = 0;
     pthread_mutex_lock(&s->lock);
+    selector_stats_t *stats = s->cfg.adaptive_selectors && s->selector_stats &&
+        tc->selector < s->cfg.selector_max ? &s->selector_stats[tc->selector] : NULL;
+    if (stats) {
+        bounded_stat_add(&stats->attempts, 1);
+        if (response->kr == KERN_SUCCESS)
+            bounded_stat_add(&stats->successes, 1);
+    }
     if (!seen_has(s->seen, tc->feedback) && s->count < MAX_CASES) {
         testcase_t persisted;
         int saved = save_case(s, tc, &persisted);
         if (saved >= 0) {
             if (append_case(s, &persisted, true)) {
                 mark_seen(s, tc->feedback);
-                if (saved == 1) s->discoveries++;
+                if (saved == 1) {
+                    s->discoveries++;
+                    if (stats && rewardable_status(response->kr))
+                        bounded_stat_add(&stats->new_status, 1);
+                }
             } else {
                 fprintf(stderr, "worker %u: could not retain status corpus case\n", w->id);
                 __sync_fetch_and_add(&s->errors, 1);
@@ -723,6 +872,9 @@ static void record_content_feedback(worker_t *w, io_service_t service,
                 if (saved == 1) {
                     s->content_discoveries++;
                     s->discoveries++;
+                    if (s->cfg.adaptive_selectors && s->selector_stats &&
+                        tc.selector < s->cfg.selector_max)
+                        bounded_stat_add(&s->selector_stats[tc.selector].new_content, 1);
                 }
             } else {
                 fprintf(stderr, "worker %u: could not retain output corpus case\n", w->id);
@@ -824,6 +976,23 @@ static void print_stats(state_t *s) {
             s->cfg.output_feedback_selector, content_count, content_discoveries,
             content_checks, s->cfg.output_feedback_probes,
             s->confirmation_calls, s->unstable_content, content_save_errors);
+    if (s->cfg.adaptive_selectors) {
+        uint32_t attempted = 0, reachable = 0, status_feedback = 0, output_feedback = 0;
+        for (uint32_t i = 0; i < s->cfg.selector_max; i++) {
+            selector_stats_t stats = selector_snapshot(s, i);
+            attempted += stats.attempts != 0;
+            reachable += stats.successes != 0;
+            status_feedback += stats.new_status != 0;
+            output_feedback += stats.new_content != 0;
+        }
+        fprintf(stderr, "adaptive_selectors=1 uniform_floor=1/%u"
+            " uniform_scheduled=%" PRIu64 " guided_scheduled=%" PRIu64
+            " attempted_selectors=%u reachable_selectors=%u"
+            " status_feedback_selectors=%u output_feedback_selectors=%u\n",
+            ADAPTIVE_UNIFORM_PERIOD, s->adaptive_uniform_calls,
+            s->adaptive_guided_calls, attempted, reachable,
+            status_feedback, output_feedback);
+    }
 }
 
 static bool write_run_end(const char *dir, int status) {
@@ -861,19 +1030,31 @@ static int fuzz(config_t cfg) {
     if (pthread_mutex_init(&s->lock, NULL)) {
         free(s); write_run_end(cfg.dir, 1); return 1;
     }
+    if (cfg.adaptive_selectors) {
+        s->selector_stats = calloc(cfg.selector_max, sizeof(*s->selector_stats));
+        if (!s->selector_stats) {
+            pthread_mutex_destroy(&s->lock); free(s);
+            write_run_end(cfg.dir, 1); return 1;
+        }
+    }
     if (!load_selectors(s)) {
+        free(s->selector_stats);
         pthread_mutex_destroy(&s->lock); free(s); write_run_end(cfg.dir, 1); return 1;
     }
     load_corpus(s);
     fprintf(stderr, "Loaded %zu corpus cases (%zu eligible successes, %u output cases); class=%s type=%u workers=%u active_selectors=%u success_bias=%u\n",
         s->count, s->successful_count, s->content_count, cfg.service, cfg.open_type, cfg.workers,
         s->active_count, cfg.success_bias);
+    if (cfg.adaptive_selectors)
+        fprintf(stderr, "adaptive_selectors=1 selector_range=%u uniform_floor=1/%u\n",
+            cfg.selector_max, ADAPTIVE_UNIFORM_PERIOD);
     clock_gettime(CLOCK_MONOTONIC, &s->started);
     pthread_t *threads = calloc(cfg.workers, sizeof(*threads));
     worker_t *workers = calloc(cfg.workers, sizeof(*workers));
     if (!threads || !workers) {
         free(threads); free(workers);
         for (size_t i = 0; i < s->count; i++) free(s->corpus[i]);
+        free(s->selector_stats);
         pthread_mutex_destroy(&s->lock); free(s); write_run_end(cfg.dir, 1); return 1;
     }
     uint32_t started_workers = 0;
@@ -890,6 +1071,7 @@ static int fuzz(config_t cfg) {
     int result = s->errors || launch_error ? 1 : 0;
     if (!write_run_end(cfg.dir, result)) result = 1;
     for (size_t i = 0; i < s->count; i++) free(s->corpus[i]);
+    free(s->selector_stats);
     pthread_mutex_destroy(&s->lock);
     free(threads); free(workers); free(s);
     return result;
@@ -923,6 +1105,7 @@ static int replay(const config_t *cfg, const char *path) {
 }
 
 static int selftest(void) {
+    if (!scheduler_policy_selftest()) return 1;
     state_t *s = calloc(1, sizeof(*s));
     if (!s) return 1;
     s->cfg.selector_max = 256; s->cfg.max_bytes = MAX_BYTES; s->cfg.max_scalars = MAX_SCALARS;
@@ -1003,6 +1186,33 @@ static int selftest(void) {
     }
     if (preserved < 6000 || s->success_seed_uses < 7000 ||
         s->success_seed_uses > 9000) return 1;
+    s->cfg.adaptive_selectors = true;
+    s->selector_stats = calloc(s->cfg.selector_max, sizeof(*s->selector_stats));
+    if (!s->selector_stats) return 1;
+    s->cfg.output_feedback_enabled = true;
+    s->cfg.output_feedback_selector = 42;
+    worker_t adaptive_a = {.state=s, .rng=UINT64_C(0x12345678)};
+    worker_t adaptive_b = {.state=s, .rng=UINT64_C(0x12345678)};
+    uint32_t full_range_uses = 0;
+    for (uint32_t i = 0; i < 1000; i++) {
+        testcase_t a, b;
+        mutate(&adaptive_a, &a);
+        mutate(&adaptive_b, &b);
+        if (!valid_case(&a) || !valid_case(&b) ||
+            a.selector >= s->cfg.selector_max || b.selector >= s->cfg.selector_max ||
+            a.selector != b.selector || case_hash(&a) != case_hash(&b)) return 1;
+        if ((i + 1) % ADAPTIVE_UNIFORM_PERIOD == 0 &&
+            a.selector != 13 && a.selector != 42)
+            full_range_uses++;
+    }
+    if (adaptive_a.scheduled_cases != 1000 || adaptive_b.scheduled_cases != 1000 ||
+        s->adaptive_uniform_calls != 400 || s->adaptive_guided_calls != 1600 ||
+        !full_range_uses)
+        return 1;
+    s->cfg.output_feedback_enabled = false;
+    s->cfg.adaptive_selectors = false;
+    free(s->selector_stats);
+    s->selector_stats = NULL;
     uint64_t k = feedback_key(s->corpus[0], KERN_SUCCESS, 0, 0);
     if (!mark_seen(s, k) || mark_seen(s, k)) return 1;
     char temp[] = "/tmp/odyssey-selftest.XXXXXX";
@@ -1131,6 +1341,7 @@ int main(int argc, char **argv) {
         {"type-max", required_argument, 0, 'T'},
         {"selector-file", required_argument, 0, 'F'},
         {"success-bias", required_argument, 0, 'P'},
+        {"adaptive-selectors", no_argument, 0, 'A'},
         {"output-feedback-selector", required_argument, 0, 'O'},
         {"output-feedback-bytes", required_argument, 0, 'Y'},
         {"output-feedback-limit", required_argument, 0, 'L'},
@@ -1148,6 +1359,7 @@ int main(int argc, char **argv) {
         if (opt == 'K') { if (strlen(optarg) >= sizeof(cfg.corpus_dir)) return 2; strcpy(cfg.corpus_dir, optarg); continue; }
         if (opt == 'f') { case_path = optarg; continue; }
         if (opt == 'F') { if (strlen(optarg) >= sizeof(cfg.selector_file)) return 2; strcpy(cfg.selector_file, optarg); continue; }
+        if (opt == 'A') { cfg.adaptive_selectors = true; continue; }
         if (!parse_u64(optarg, &num)) { fprintf(stderr, "Invalid number: %s\n", optarg); return 2; }
         switch (opt) {
         case 't': if (num > UINT32_MAX) return 2; cfg.open_type = (uint32_t)num; break;

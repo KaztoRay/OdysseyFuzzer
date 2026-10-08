@@ -19,7 +19,10 @@
 
 /* Every destination is a receive right allocated in this process. */
 #define CASE_MAGIC UINT32_C(0x4f445950)
-#define CASE_VERSION 1U
+#define CASE_VERSION_V1 1U
+#define CASE_VERSION_V2 2U
+#define CASE_VERSION CASE_VERSION_V2
+#define V2_HASH_DOMAIN UINT64_C(0x6d616368706f7274)
 #define MAX_STEPS 24U
 #define MAX_SLOTS 8U
 #define MAX_CASES 32768U
@@ -28,6 +31,26 @@
 #define MAX_OOL 64U
 #define RECEIVE_BYTES 512U
 #define MAX_CHECKPOINT_EVERY 1024U
+
+/* v2 SEND option bits. No receive right leaves this task. */
+#define SEND_MODE_MASK 3U
+#define SEND_MODE_INLINE 0U
+#define SEND_MODE_OOL 1U
+#define SEND_MODE_PORT 2U
+#define SEND_MODE_OOL_PORTS 3U
+#define SEND_DEST_MAKE_SEND 4U
+#define SEND_DESC_COPY_SEND 8U
+#define SEND_TWO_OOL_PORTS 16U
+#define SEND_OPTION_MASK 31U
+
+#define TRAIT_SEND_PORT (1U << 11)
+#define TRAIT_SEND_OOL_PORTS (1U << 12)
+#define TRAIT_SEND_TWO_PORTS (1U << 13)
+#define TRAIT_DESC_MAKE_SEND (1U << 14)
+#define TRAIT_DESC_COPY_SEND (1U << 15)
+#define TRAIT_RECEIVE_PORT (1U << 16)
+#define TRAIT_RECEIVE_OOL_PORTS (1U << 17)
+#define TRAIT_RECEIVE_TWO_PORTS (1U << 18)
 
 enum {
     ACT_ALLOCATE, ACT_INSERT_SEND, ACT_SEND, ACT_RECEIVE,
@@ -78,6 +101,7 @@ typedef struct {
     char seed_corpus[PATH_MAX];
     uint64_t duration, iterations, seed;
     uint32_t checkpoint_every;
+    bool ool_ports;
 } config_t;
 
 typedef struct {
@@ -103,6 +127,14 @@ typedef struct {
     uint8_t bytes[MAX_INLINE];
 } complex_message_t;
 
+/* The descriptor in this message is 12 or 16 bytes on LP64. Keep the
+   serialized descriptor and inline bytes adjacent, without union padding. */
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    uint8_t bytes[sizeof(mach_msg_ool_ports_descriptor_t) + MAX_INLINE];
+} v2_complex_message_t;
+
 typedef union {
     mach_msg_header_t header;
     uint8_t bytes[RECEIVE_BYTES];
@@ -119,6 +151,21 @@ _Static_assert(offsetof(complex_message_t, bytes) ==
                sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t) +
                sizeof(mach_msg_ool_descriptor_t),
                "complex message payload has unexpected padding");
+_Static_assert(offsetof(v2_complex_message_t, bytes) ==
+               sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t),
+               "v2 descriptor is not adjacent to message body");
+_Static_assert(sizeof(mach_msg_port_descriptor_t) <=
+               sizeof(mach_msg_ool_ports_descriptor_t),
+               "port descriptor exceeds v2 descriptor capacity");
+_Static_assert(sizeof(mach_msg_port_descriptor_t) == 12,
+               "unexpected user port descriptor size");
+#if defined(__LP64__)
+_Static_assert(sizeof(mach_msg_ool_ports_descriptor_t) == 16,
+               "unexpected LP64 OOL ports descriptor size");
+#else
+_Static_assert(sizeof(mach_msg_ool_ports_descriptor_t) == 12,
+               "unexpected ILP32 OOL ports descriptor size");
+#endif
 
 static volatile sig_atomic_t stop_requested;
 static uint64_t rng_state;
@@ -167,6 +214,7 @@ static bool seen_add(uint64_t *table, uint64_t key) {
 
 static uint64_t input_hash(const machport_case_t *tc) {
     uint64_t h = mix(tc->step_count);
+    if (tc->version == CASE_VERSION_V2) h = mix(h ^ V2_HASH_DOMAIN);
     for (uint32_t i = 0; i < tc->step_count; i++) {
         const step_t *s = &tc->steps[i];
         uint64_t packed = (uint64_t)s->action | ((uint64_t)s->target << 8) |
@@ -178,12 +226,14 @@ static uint64_t input_hash(const machport_case_t *tc) {
 }
 
 static bool same_input(const machport_case_t *a, const machport_case_t *b) {
-    return a->step_count == b->step_count &&
+    return a->version == b->version && a->step_count == b->step_count &&
         memcmp(a->steps, b->steps, a->step_count * sizeof(step_t)) == 0;
 }
 
-static uint64_t feedback_hash(const result_t *r) {
+static uint64_t feedback_hash(const machport_case_t *tc) {
+    const result_t *r = &tc->result;
     uint64_t h = UINT64_C(0x9ac5a52ed52b2471);
+    if (tc->version == CASE_VERSION_V2) h = mix(h ^ V2_HASH_DOMAIN);
     const uint32_t fields[] = {
         r->allocated, r->inserted, r->sent, r->received, r->qlimit,
         r->refs, r->lifecycle, r->errors, r->errors_by_action,
@@ -194,7 +244,8 @@ static uint64_t feedback_hash(const result_t *r) {
     return h ? h : 1;
 }
 
-static size_t feedback_features(const result_t *r, uint64_t out[14]) {
+static size_t feedback_features(const machport_case_t *tc, uint64_t out[14]) {
+    const result_t *r = &tc->result;
     const uint64_t fields[] = {
         r->allocated, r->inserted, r->sent, r->received, r->qlimit,
         r->refs, r->lifecycle, r->errors, r->errors_by_action,
@@ -205,21 +256,23 @@ static size_t feedback_features(const result_t *r, uint64_t out[14]) {
         ((uint64_t)r->message_traits << 32) | r->received
     };
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
-        out[i] = mix(mix((uint64_t)i + 1) ^ fields[i]);
+        out[i] = mix((tc->version == CASE_VERSION_V2 ?
+            mix(mix((uint64_t)i + 1) ^ V2_HASH_DOMAIN) :
+            mix((uint64_t)i + 1)) ^ fields[i]);
     return sizeof(fields) / sizeof(fields[0]);
 }
 
-static bool has_new_feature(const result_t *r) {
+static bool has_new_feature(const machport_case_t *tc) {
     uint64_t features[14];
-    size_t n = feedback_features(r, features);
+    size_t n = feedback_features(tc, features);
     for (size_t i = 0; i < n; i++)
         if (!seen_has(feature_seen, features[i])) return true;
     return false;
 }
 
-static void mark_features(const result_t *r) {
+static void mark_features(const machport_case_t *tc) {
     uint64_t features[14];
-    size_t n = feedback_features(r, features);
+    size_t n = feedback_features(tc, features);
     for (size_t i = 0; i < n; i++) seen_add(feature_seen, features[i]);
 }
 
@@ -251,11 +304,16 @@ static bool prepare_workdir(const config_t *cfg) {
 }
 
 static bool valid_case(const machport_case_t *tc) {
-    if (tc->magic != CASE_MAGIC || tc->version != CASE_VERSION ||
+    if (tc->magic != CASE_MAGIC ||
+        (tc->version != CASE_VERSION_V1 && tc->version != CASE_VERSION_V2) ||
         tc->reserved != 0 || !tc->step_count || tc->step_count > MAX_STEPS)
         return false;
-    for (uint32_t i = 0; i < tc->step_count; i++)
+    for (uint32_t i = 0; i < tc->step_count; i++) {
         if (tc->steps[i].action >= ACT_COUNT) return false;
+        if (tc->version == CASE_VERSION_V2 &&
+            tc->steps[i].action == ACT_SEND &&
+            (tc->steps[i].option & ~SEND_OPTION_MASK)) return false;
+    }
     for (uint32_t i = tc->step_count; i < MAX_STEPS; i++) {
         static const step_t zero = {0};
         if (memcmp(&tc->steps[i], &zero, sizeof(zero))) return false;
@@ -269,6 +327,23 @@ static bool read_case(const char *path, machport_case_t *tc) {
     bool ok = fread(tc, 1, sizeof(*tc), f) == sizeof(*tc) && fgetc(f) == EOF;
     if (fclose(f)) ok = false;
     return ok && valid_case(tc);
+}
+
+static bool valid_saved_result(const machport_case_t *tc) {
+    const result_t *r = &tc->result;
+    const uint32_t fields[] = {
+        r->allocated, r->inserted, r->sent, r->received, r->qlimit,
+        r->refs, r->lifecycle, r->errors, r->errors_by_action,
+        r->message_traits
+    };
+    const uint32_t masks[] = {
+        0xffU, 0xffU, 0xfffU, 0xfffU, 0xffffU,
+        0xffffU, 0x3fU, 0x3ffU, 0x7ffffffU,
+        tc->version == CASE_VERSION_V2 ? 0x7ffffU : 0x7ffU
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        if (fields[i] & ~masks[i]) return false;
+    return tc->feedback == feedback_hash(tc);
 }
 
 static bool write_all(int fd, const void *data, size_t len) {
@@ -316,8 +391,10 @@ static bool write_run_marker(const config_t *cfg, const char *name, int status) 
     if (fd < 0) return false;
     int n = !strcmp(name, "run-start") ?
         dprintf(fd, "class=MachPortUserAPI\nname=machport\ntype=0\n"
-                "started=%lld\nseed=%" PRIu64 "\ncheckpoint_every=%u\n",
-                (long long)time(NULL), cfg->seed, cfg->checkpoint_every) :
+                "started=%lld\nseed=%" PRIu64 "\ncheckpoint_every=%u\n"
+                "ool_ports=%s\n",
+                (long long)time(NULL), cfg->seed, cfg->checkpoint_every,
+                cfg->ool_ports ? "on" : "off") :
         dprintf(fd, "ended=%lld\nstatus=%d\n", (long long)time(NULL), status);
     bool ok = n > 0 && fsync(fd) == 0;
     if (close(fd)) ok = false;
@@ -359,8 +436,8 @@ static save_status_t save_case(const config_t *cfg, const machport_case_t *tc) {
     struct stat st;
     machport_case_t old;
     return lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
-        read_case(path, &old) && same_input(&old, tc) &&
-        old.feedback == tc->feedback &&
+        read_case(path, &old) && valid_saved_result(&old) &&
+        same_input(&old, tc) && old.feedback == tc->feedback &&
         memcmp(&old.result, &tc->result, sizeof(tc->result)) == 0 ?
         SAVE_EXISTS : SAVE_ERROR;
 }
@@ -395,7 +472,7 @@ static void load_corpus_directory(const char *directory) {
         struct stat st;
         if (lstat(path, &st) || !S_ISREG(st.st_mode)) continue;
         machport_case_t tc;
-        if (!read_case(path, &tc) || tc.feedback != feedback_hash(&tc.result))
+        if (!read_case(path, &tc) || !valid_saved_result(&tc))
             continue;
         char expected[64];
         snprintf(expected, sizeof(expected), "%016" PRIx64 ".case", input_hash(&tc));
@@ -403,7 +480,7 @@ static void load_corpus_directory(const char *directory) {
         uint64_t ih = input_hash(&tc);
         if (seen_has(input_seen, ih)) continue;
         if (seen_has(feedback_seen, tc.feedback) ||
-            !has_new_feature(&tc.result)) {
+            !has_new_feature(&tc)) {
             seen_add(input_seen, ih);
             seen_add(feedback_seen, tc.feedback);
             continue;
@@ -411,7 +488,7 @@ static void load_corpus_directory(const char *directory) {
         if (!append_case(&tc)) break;
         seen_add(input_seen, ih);
         seen_add(feedback_seen, tc.feedback);
-        mark_features(&tc.result);
+        mark_features(&tc);
     }
     for (int i = 0; i < count; i++) free(entries[i]);
     free(entries);
@@ -592,7 +669,97 @@ static void do_send(port_state_t *state, const step_t *s, result_t *r) {
         inline_size <= 16 ? 1 : inline_size <= 64 ? 2 : 3));
 }
 
-static void do_receive(port_state_t *state, const step_t *s, result_t *r) {
+static void do_send_v2(port_state_t *state, const step_t *s, result_t *r) {
+    unsigned mode = s->option & SEND_MODE_MASK;
+    if (mode <= SEND_MODE_OOL) {
+        /* The v1 sender remains byte-for-byte equivalent for both of its
+           descriptor layouts; only the v2 option encoding is translated. */
+        step_t legacy = *s;
+        legacy.option = (uint8_t)(mode |
+            ((s->option & SEND_DEST_MAKE_SEND) ? 2U : 0U));
+        do_send(state, &legacy, r);
+        return;
+    }
+
+    unsigned destination_index = s->target % MAX_SLOTS;
+    port_slot_t *destination = &state->slots[destination_index];
+    if (!destination->live ||
+        (!(s->option & SEND_DEST_MAKE_SEND) && !destination->send_refs)) {
+        r->lifecycle |= LIFE_SKIPPED_EMPTY;
+        return;
+    }
+    mach_port_t dest = destination->name;
+    unsigned first_index = (s->value >> 16) & (MAX_SLOTS - 1U);
+    unsigned second_index = (s->value >> 19) & (MAX_SLOTS - 1U);
+    bool two_ports = mode == SEND_MODE_OOL_PORTS &&
+        (s->option & SEND_TWO_OOL_PORTS);
+    port_slot_t *first = &state->slots[first_index];
+    port_slot_t *second = &state->slots[second_index];
+    if (!first->live || (two_ports && !second->live)) {
+        r->lifecycle |= LIFE_SKIPPED_EMPTY;
+        return;
+    }
+    bool copy = (s->option & SEND_DESC_COPY_SEND) != 0;
+    if (copy && (!first->send_refs || (two_ports && !second->send_refs))) {
+        r->lifecycle |= LIFE_SKIPPED_EMPTY;
+        return;
+    }
+    mach_msg_type_name_t descriptor_disposition = copy ?
+        MACH_MSG_TYPE_COPY_SEND : MACH_MSG_TYPE_MAKE_SEND;
+    mach_msg_type_name_t destination_disposition =
+        (s->option & SEND_DEST_MAKE_SEND) ?
+        MACH_MSG_TYPE_MAKE_SEND : MACH_MSG_TYPE_COPY_SEND;
+    mach_msg_size_t inline_size = inline_length(s);
+    v2_complex_message_t msg = {0};
+    msg.header.msgh_bits = MACH_MSGH_BITS(destination_disposition, 0) |
+                           MACH_MSGH_BITS_COMPLEX;
+    msg.header.msgh_remote_port = dest;
+    msg.header.msgh_local_port = MACH_PORT_NULL;
+    msg.header.msgh_voucher_port = MACH_PORT_NULL;
+    msg.header.msgh_id = (mach_msg_id_t)(s->value & 0x7fffU);
+    msg.body.msgh_descriptor_count = 1;
+
+    mach_port_t names[2] = {first->name, two_ports ? second->name : MACH_PORT_NULL};
+    size_t descriptor_size;
+    if (mode == SEND_MODE_PORT) {
+        mach_msg_port_descriptor_t descriptor = {0};
+        descriptor.name = first->name;
+        descriptor.disposition = descriptor_disposition;
+        descriptor.type = MACH_MSG_PORT_DESCRIPTOR;
+        descriptor_size = sizeof(descriptor);
+        memcpy(msg.bytes, &descriptor, descriptor_size);
+    } else {
+        mach_msg_ool_ports_descriptor_t descriptor = {0};
+        descriptor.address = names;
+        descriptor.count = two_ports ? 2U : 1U;
+        descriptor.deallocate = FALSE;
+        descriptor.copy = MACH_MSG_PHYSICAL_COPY;
+        descriptor.disposition = descriptor_disposition;
+        descriptor.type = MACH_MSG_OOL_PORTS_DESCRIPTOR;
+        descriptor_size = sizeof(descriptor);
+        memcpy(msg.bytes, &descriptor, descriptor_size);
+    }
+    fill_payload(msg.bytes + descriptor_size, inline_size, s->value);
+    msg.header.msgh_size = (mach_msg_size_t)
+        (offsetof(v2_complex_message_t, bytes) + descriptor_size + inline_size);
+    mach_msg_return_t kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+        msg.header.msgh_size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    if (kr != MACH_MSG_SUCCESS) { record_error(r, ACT_SEND, kr); return; }
+    r->sent |= 1U << destination_index;
+    r->sent |= 1U << (9 + ((s->option & SEND_DEST_MAKE_SEND) ? 2 : 0));
+    r->message_traits |= 1U << 1;
+    r->message_traits |= 1U <<
+        ((s->option & SEND_DEST_MAKE_SEND) ? 2 : 3);
+    r->message_traits |= 1U << (4 + (inline_size == 0 ? 0 :
+        inline_size <= 16 ? 1 : inline_size <= 64 ? 2 : 3));
+    r->message_traits |= mode == SEND_MODE_PORT ?
+        TRAIT_SEND_PORT : TRAIT_SEND_OOL_PORTS;
+    if (two_ports) r->message_traits |= TRAIT_SEND_TWO_PORTS;
+    r->message_traits |= copy ? TRAIT_DESC_COPY_SEND : TRAIT_DESC_MAKE_SEND;
+}
+
+static void do_receive(port_state_t *state, const step_t *s, result_t *r,
+                       bool v2) {
     static const mach_msg_size_t capacities[] = {48, 80, 160, RECEIVE_BYTES};
     unsigned index = s->target % MAX_SLOTS;
     unsigned cap_index = s->other % 4U;
@@ -625,6 +792,35 @@ static void do_receive(port_state_t *state, const step_t *s, result_t *r) {
         if (body.msgh_descriptor_count == 1 &&
             desc.type == MACH_MSG_OOL_DESCRIPTOR && desc.size <= MAX_OOL)
             r->message_traits |= 1U << 10;
+    }
+    if (v2 && complex && msg.header.msgh_size >=
+        sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t) +
+        sizeof(mach_msg_type_descriptor_t)) {
+        mach_msg_body_t body;
+        mach_msg_type_descriptor_t type;
+        size_t offset = sizeof(mach_msg_header_t) + sizeof(body);
+        memcpy(&body, msg.bytes + sizeof(mach_msg_header_t), sizeof(body));
+        memcpy(&type, msg.bytes + offset, sizeof(type));
+        if (body.msgh_descriptor_count == 1 &&
+            type.type == MACH_MSG_PORT_DESCRIPTOR &&
+            msg.header.msgh_size >= offset + sizeof(mach_msg_port_descriptor_t)) {
+            mach_msg_port_descriptor_t descriptor;
+            memcpy(&descriptor, msg.bytes + offset, sizeof(descriptor));
+            if (MACH_PORT_VALID(descriptor.name))
+                r->message_traits |= TRAIT_RECEIVE_PORT;
+        } else if (body.msgh_descriptor_count == 1 &&
+                   type.type == MACH_MSG_OOL_PORTS_DESCRIPTOR &&
+                   msg.header.msgh_size >= offset +
+                       sizeof(mach_msg_ool_ports_descriptor_t)) {
+            mach_msg_ool_ports_descriptor_t descriptor;
+            memcpy(&descriptor, msg.bytes + offset, sizeof(descriptor));
+            if (descriptor.address && descriptor.count >= 1 &&
+                descriptor.count <= 2) {
+                r->message_traits |= TRAIT_RECEIVE_OOL_PORTS;
+                if (descriptor.count == 2)
+                    r->message_traits |= TRAIT_RECEIVE_TWO_PORTS;
+            }
+        }
     }
     /* This releases any OOL mapping delivered by the kernel. */
     mach_msg_destroy(&msg.header);
@@ -697,8 +893,15 @@ static bool execute_case(machport_case_t *tc) {
             allocate_slot(&state, &result, index, ACT_ALLOCATE); break;
         case ACT_INSERT_SEND:
             insert_send(&state, &result, index, ACT_INSERT_SEND); break;
-        case ACT_SEND: do_send(&state, s, &result); break;
-        case ACT_RECEIVE: do_receive(&state, s, &result); break;
+        case ACT_SEND:
+            if (tc->version == CASE_VERSION_V2)
+                do_send_v2(&state, s, &result);
+            else do_send(&state, s, &result);
+            break;
+        case ACT_RECEIVE:
+            do_receive(&state, s, &result,
+                       tc->version == CASE_VERSION_V2);
+            break;
         case ACT_SET_QLIMIT: do_set_qlimit(&state, s, &result); break;
         case ACT_GET_REFS: do_get_refs(&state, s, &result); break;
         case ACT_DEALLOCATE_SEND: do_deallocate_send(&state, s, &result); break;
@@ -720,7 +923,7 @@ static bool execute_case(machport_case_t *tc) {
     }
     bool cleaned = release_resources(&state, &result);
     tc->result = result;
-    tc->feedback = feedback_hash(&result);
+    tc->feedback = feedback_hash(tc);
     return cleaned;
 }
 
@@ -731,7 +934,7 @@ static void add_step(machport_case_t *tc, unsigned action, unsigned target,
         (uint8_t)other, (uint8_t)option, value};
 }
 
-static step_t random_step(void) {
+static step_t random_step(bool allow_ool_ports) {
     static const uint8_t weighted[] = {
         ACT_ALLOCATE, ACT_INSERT_SEND,
         ACT_SEND, ACT_SEND, ACT_SEND, ACT_SEND,
@@ -746,15 +949,28 @@ static step_t random_step(void) {
         .option=(uint8_t)rnd(4),
         .value=(uint32_t)rand64()
     };
+    if (s.action == ACT_SEND) {
+        unsigned mode = rnd(allow_ool_ports ? 4 : 3);
+        unsigned option = mode | (rnd(2) ? SEND_DEST_MAKE_SEND : 0);
+        if (mode >= SEND_MODE_PORT && rnd(2))
+            option |= SEND_DESC_COPY_SEND;
+        if (mode == SEND_MODE_OOL_PORTS && rnd(2))
+            option |= SEND_TWO_OOL_PORTS;
+        s.option = (uint8_t)option;
+        unsigned first = rnd(10) < 7 ? 0 : rnd(MAX_SLOTS);
+        unsigned second = rnd(10) < 5 ? 0 : rnd(MAX_SLOTS);
+        s.value = (s.value & ~UINT32_C(0x003f0000)) |
+            (first << 16) | (second << 19);
+    }
     if (s.action == ACT_RECEIVE) s.other = (uint8_t)rnd(4);
     if (s.action == ACT_SET_QLIMIT) s.other = (uint8_t)rnd(8);
     return s;
 }
 
-static void fresh_case(machport_case_t *tc) {
+static void fresh_case(machport_case_t *tc, bool allow_ool_ports) {
     memset(tc, 0, sizeof(*tc));
     tc->magic = CASE_MAGIC; tc->version = CASE_VERSION;
-    switch (rnd(6)) {
+    switch (rnd(allow_ool_ports ? 9 : 8)) {
     case 0:
         add_step(tc, ACT_SEND, 0, 16, 0, (uint32_t)rand64());
         add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
@@ -781,25 +997,51 @@ static void fresh_case(machport_case_t *tc) {
     case 4:
         add_step(tc, ACT_DEALLOCATE_SEND, 0, 0, 0, 0);
         add_step(tc, ACT_SEND, 0, 20, 0, (uint32_t)rand64());
-        add_step(tc, ACT_SEND, 0, 20, 2, (uint32_t)rand64());
+        add_step(tc, ACT_SEND, 0, 20, SEND_DEST_MAKE_SEND,
+                 (uint32_t)rand64());
         add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
         add_step(tc, ACT_INSERT_SEND, 0, 0, 0, 0);
         break;
-    default:
+    case 5:
         add_step(tc, ACT_DESTROY, 0, 0, 0, 0);
         add_step(tc, ACT_RECREATE, 0, 0, 1, 0);
         add_step(tc, ACT_SEND, 0, 8, 0, (uint32_t)rand64());
         add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
         break;
+    case 6:
+        add_step(tc, ACT_SEND, 0, 24, SEND_MODE_PORT, 0);
+        add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
+        break;
+    case 7:
+        add_step(tc, ACT_SEND, 0, 32,
+                 SEND_MODE_PORT | SEND_DESC_COPY_SEND, 0);
+        add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
+        break;
+    default:
+        add_step(tc, ACT_ALLOCATE, 1, 0, 0, 0);
+        add_step(tc, ACT_SEND, 0, 40,
+                 SEND_MODE_OOL_PORTS | SEND_TWO_OOL_PORTS,
+                 1U << 19);
+        add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
+        break;
     }
     unsigned extra = rnd(9);
     for (unsigned i = 0; i < extra; i++) {
-        step_t s = random_step();
+        step_t s = random_step(allow_ool_ports);
         add_step(tc, s.action, s.target, s.other, s.option, s.value);
     }
 }
 
-static void mutate_case(machport_case_t *tc) {
+static void mutate_case(machport_case_t *tc, bool allow_ool_ports) {
+    if (tc->version == CASE_VERSION_V1) {
+        for (uint32_t i = 0; i < tc->step_count; i++) {
+            step_t *s = &tc->steps[i];
+            if (s->action == ACT_SEND)
+                s->option = (uint8_t)((s->option & 1U) |
+                    ((s->option & 2U) ? SEND_DEST_MAKE_SEND : 0U));
+        }
+    }
+    tc->version = CASE_VERSION_V2;
     unsigned changes = 1 + rnd(4);
     while (changes--) {
         unsigned edit = rnd(7);
@@ -808,31 +1050,45 @@ static void mutate_case(machport_case_t *tc) {
             index = rnd(tc->step_count + 1U);
             memmove(&tc->steps[index + 1], &tc->steps[index],
                     (tc->step_count - index) * sizeof(step_t));
-            tc->steps[index] = random_step();
+            tc->steps[index] = random_step(allow_ool_ports);
             tc->step_count++;
         } else if (edit == 1 && tc->step_count > 1) {
             memmove(&tc->steps[index], &tc->steps[index + 1],
                     (tc->step_count - index - 1) * sizeof(step_t));
             tc->step_count--;
             memset(&tc->steps[tc->step_count], 0, sizeof(step_t));
-        } else if (edit == 2) tc->steps[index] = random_step();
+        } else if (edit == 2)
+            tc->steps[index] = random_step(allow_ool_ports);
         else if (edit == 3) tc->steps[index].action = (uint8_t)rnd(ACT_COUNT);
         else if (edit == 4) tc->steps[index].target = (uint8_t)rnd(MAX_SLOTS);
         else if (edit == 5) {
             tc->steps[index].other ^= (uint8_t)(1U << rnd(7));
-            tc->steps[index].option ^= (uint8_t)(1U << rnd(3));
+            tc->steps[index].option ^= (uint8_t)(1U << rnd(5));
         } else tc->steps[index].value ^= (uint32_t)rand64();
+    }
+    for (uint32_t i = 0; i < tc->step_count; i++) {
+        step_t *s = &tc->steps[i];
+        if (s->action != ACT_SEND) continue;
+        unsigned mode = s->option & SEND_MODE_MASK;
+        if (!allow_ool_ports && mode == SEND_MODE_OOL_PORTS) {
+            mode = SEND_MODE_PORT;
+            s->option = (uint8_t)((s->option & ~SEND_MODE_MASK) | mode);
+        }
+        unsigned mask = SEND_MODE_MASK | SEND_DEST_MAKE_SEND;
+        if (mode >= SEND_MODE_PORT) mask |= SEND_DESC_COPY_SEND;
+        if (mode == SEND_MODE_OOL_PORTS) mask |= SEND_TWO_OOL_PORTS;
+        s->option &= (uint8_t)mask;
     }
     tc->reserved = 0;
     tc->feedback = 0;
     memset(&tc->result, 0, sizeof(tc->result));
 }
 
-static void generate_case(machport_case_t *tc) {
+static void generate_case(machport_case_t *tc, bool allow_ool_ports) {
     if (corpus_count && rnd(10) < 7) {
         *tc = *corpus[rnd((uint32_t)corpus_count)];
-        mutate_case(tc);
-    } else fresh_case(tc);
+        mutate_case(tc, allow_ool_ports);
+    } else fresh_case(tc, allow_ool_ports);
 }
 
 static uint64_t elapsed_ms(const struct timespec *start) {
@@ -868,21 +1124,23 @@ static void usage(FILE *out) {
     fprintf(out, "Usage:\n"
         "  odyssey-machport fuzz [--duration SEC] [--iterations N] "
         "[--workdir DIR] [--seed N] [--seed-corpus DIR] "
-        "[--checkpoint-every N]\n"
+        "[--checkpoint-every N] [--ool-ports]\n"
         "  odyssey-machport replay --case FILE [--workdir DIR]\n"
-        "  odyssey-machport selftest\n\n"
+        "  odyssey-machport selftest [--ool-ports]\n\n"
         "Defaults: duration 60 seconds, iterations unlimited, "
         "fresh workdir runs/machport-<time>-<pid>, checkpoint every case.\n"
-        "Every input is written to pending-machport-PID.case before execution.\n");
+        "Every input is written to pending-machport-PID.case before execution.\n"
+        "OOL port arrays are generated only with --ool-ports; explicit replay\n"
+        "of a saved case always follows that case's descriptor mode.\n");
 }
 
-static int selftest(void) {
+static int selftest(bool allow_ool_ports) {
     char path[] = "/tmp/odyssey-machport-selftest.XXXXXX";
     if (!mkdtemp(path)) { perror("mkdtemp"); return 1; }
     config_t cfg = {.checkpoint_every=1};
     snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", path);
     bool ok = prepare_workdir(&cfg);
-    machport_case_t tc = {.magic=CASE_MAGIC, .version=CASE_VERSION}, loaded;
+    machport_case_t tc = {.magic=CASE_MAGIC, .version=CASE_VERSION_V1}, loaded;
     add_step(&tc, ACT_SEND, 0, 16, 0, 47);
     add_step(&tc, ACT_RECEIVE, 0, 3, 0, 0);
     add_step(&tc, ACT_GET_REFS, 0, 0, 1, 0);
@@ -894,22 +1152,75 @@ static int selftest(void) {
     if (ok) ok = read_case(pending, &loaded) &&
         memcmp(&tc, &loaded, sizeof(tc)) == 0;
     if (ok) ok = execute_case(&tc) && (tc.result.sent & 1U) &&
-        (tc.result.received & 1U) && tc.feedback == feedback_hash(&tc.result);
+        (tc.result.received & 1U) && tc.feedback == feedback_hash(&tc);
     if (ok) ok = save_case(&cfg, &tc) == SAVE_NEW &&
         save_case(&cfg, &tc) == SAVE_EXISTS;
     if (ok) {
         load_corpus(&cfg);
         ok = corpus_count == 1 && seen_has(feedback_seen, tc.feedback) &&
             seen_has(input_seen, input_hash(&tc)) &&
-            !has_new_feature(&tc.result);
+            !has_new_feature(&tc);
     }
     if (ok) {
-        machport_case_t complex = {.magic=CASE_MAGIC, .version=CASE_VERSION};
+        machport_case_t complex = {.magic=CASE_MAGIC,
+                                   .version=CASE_VERSION_V1};
         add_step(&complex, ACT_SEND, 0, 16, 1, 59);
         add_step(&complex, ACT_RECEIVE, 0, 3, 0, 0);
         ok = execute_case(&complex) && (complex.result.sent & 1U) &&
             (complex.result.received & 1U) &&
             (complex.result.message_traits & (1U << 10));
+    }
+    machport_case_t port_case = {.magic=CASE_MAGIC,
+                                 .version=CASE_VERSION_V2};
+    add_step(&port_case, ACT_SEND, 0, 16, SEND_MODE_PORT, 0);
+    add_step(&port_case, ACT_RECEIVE, 0, 3, 0, 0);
+    if (ok) ok = execute_case(&port_case) && (port_case.result.sent & 1U) &&
+        (port_case.result.received & 1U) &&
+        (port_case.result.message_traits & TRAIT_SEND_PORT) &&
+        (port_case.result.message_traits & TRAIT_RECEIVE_PORT) &&
+        port_case.feedback == feedback_hash(&port_case) &&
+        save_case(&cfg, &port_case) == SAVE_NEW &&
+        save_case(&cfg, &port_case) == SAVE_EXISTS;
+    machport_case_t copied_port = {.magic=CASE_MAGIC,
+                                   .version=CASE_VERSION_V2};
+    add_step(&copied_port, ACT_SEND, 0, 16,
+             SEND_MODE_PORT | SEND_DESC_COPY_SEND, 0);
+    add_step(&copied_port, ACT_RECEIVE, 0, 3, 0, 0);
+    if (ok) ok = execute_case(&copied_port) &&
+        (copied_port.result.sent & 1U) &&
+        (copied_port.result.received & 1U) &&
+        (copied_port.result.message_traits & TRAIT_DESC_COPY_SEND) &&
+        (copied_port.result.message_traits & TRAIT_RECEIVE_PORT);
+    machport_case_t ool_ports_case = {.magic=CASE_MAGIC,
+                                     .version=CASE_VERSION_V2};
+    add_step(&ool_ports_case, ACT_ALLOCATE, 1, 0, 0, 0);
+    add_step(&ool_ports_case, ACT_SEND, 0, 32,
+             SEND_MODE_OOL_PORTS | SEND_TWO_OOL_PORTS, 1U << 19);
+    add_step(&ool_ports_case, ACT_RECEIVE, 0, 3, 0, 0);
+    bool ool_ports_rejected = false;
+    if (ok && allow_ool_ports) {
+        ok = execute_case(&ool_ports_case);
+        if (ok && !(ool_ports_case.result.sent & 1U) &&
+            !(ool_ports_case.result.received & 1U) &&
+            (ool_ports_case.result.errors_by_action & (7U << (ACT_SEND * 3)))) {
+            /* Ordinary receive rights may reject OOL port arrays. Record
+               that the path was attempted, without claiming it was tested. */
+            ool_ports_rejected = true;
+        } else if (ok) {
+            ok = (ool_ports_case.result.sent & 1U) &&
+                (ool_ports_case.result.received & 1U) &&
+                (ool_ports_case.result.message_traits & TRAIT_SEND_OOL_PORTS) &&
+                (ool_ports_case.result.message_traits & TRAIT_SEND_TWO_PORTS) &&
+                (ool_ports_case.result.message_traits & TRAIT_RECEIVE_OOL_PORTS) &&
+                (ool_ports_case.result.message_traits & TRAIT_RECEIVE_TWO_PORTS) &&
+                ool_ports_case.feedback == feedback_hash(&ool_ports_case) &&
+                save_case(&cfg, &ool_ports_case) == SAVE_NEW &&
+                save_case(&cfg, &ool_ports_case) == SAVE_EXISTS;
+        }
+        if (ool_ports_rejected)
+            fprintf(stderr, "machport OOL port array: rejected by target; "
+                "send and receive path not validated (errors=%08x)\n",
+                ool_ports_case.result.errors);
     }
     print_result(&tc);
     release_corpus();
@@ -917,14 +1228,27 @@ static int selftest(void) {
     snprintf(name, sizeof(name), "%016" PRIx64 ".case", input_hash(&tc));
     path_join(corpus_dir, sizeof(corpus_dir), path, "corpus");
     path_join(case_path, sizeof(case_path), corpus_dir, name);
+    unlink(case_path);
+    snprintf(name, sizeof(name), "%016" PRIx64 ".case", input_hash(&port_case));
+    path_join(case_path, sizeof(case_path), corpus_dir, name);
+    unlink(case_path);
+    snprintf(name, sizeof(name), "%016" PRIx64 ".case",
+             input_hash(&ool_ports_case));
+    path_join(case_path, sizeof(case_path), corpus_dir, name);
     unlink(case_path); unlink(pending); rmdir(corpus_dir); rmdir(path);
-    fprintf(stderr, "machport selftest: %s\n", ok ? "ok" : "failed");
+    fprintf(stderr, "machport selftest: %s%s\n", ok ? "ok" : "failed",
+        ool_ports_rejected ? " (OOL port array rejected)" : "");
     return ok ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) { usage(stderr); return 2; }
-    if (!strcmp(argv[1], "selftest")) return selftest();
+    if (!strcmp(argv[1], "selftest")) {
+        if (argc == 2) return selftest(false);
+        if (argc == 3 && !strcmp(argv[2], "--ool-ports"))
+            return selftest(true);
+        usage(stderr); return 2;
+    }
     bool fuzz = !strcmp(argv[1], "fuzz");
     if (!fuzz && strcmp(argv[1], "replay")) { usage(stderr); return 2; }
     config_t cfg = {.checkpoint_every=1};
@@ -941,6 +1265,7 @@ int main(int argc, char **argv) {
         {"seed", required_argument, NULL, 's'},
         {"seed-corpus", required_argument, NULL, 'p'},
         {"checkpoint-every", required_argument, NULL, 'k'},
+        {"ool-ports", no_argument, NULL, 'o'},
         {"case", required_argument, NULL, 'c'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
@@ -979,6 +1304,10 @@ int main(int argc, char **argv) {
                 usage(stderr); return 2;
             }
             cfg.checkpoint_every = (uint32_t)value;
+            break;
+        case 'o':
+            if (!fuzz) { usage(stderr); return 2; }
+            cfg.ool_ports = true;
             break;
         case 'c': case_path = optarg; break;
         case 'h': usage(stdout); return 0;
@@ -1048,7 +1377,7 @@ int main(int argc, char **argv) {
             status = 2; break;
         }
         machport_case_t tc;
-        generate_case(&tc);
+        generate_case(&tc, cfg.ool_ports);
         bool sync = executions % cfg.checkpoint_every == 0;
         if (!write_pending(pending_fd, &tc, sync)) {
             perror("pending case"); status = 1; break;
@@ -1059,7 +1388,7 @@ int main(int argc, char **argv) {
         }
         executions++;
         if (seen_has(feedback_seen, tc.feedback) ||
-            !has_new_feature(&tc.result)) {
+            !has_new_feature(&tc)) {
             skipped_non_novel++; continue;
         }
         uint64_t ih = input_hash(&tc);
@@ -1070,7 +1399,7 @@ int main(int argc, char **argv) {
         }
         seen_add(input_seen, ih);
         seen_add(feedback_seen, tc.feedback);
-        mark_features(&tc.result);
+        mark_features(&tc);
         if (saved == SAVE_NEW) {
             discoveries++;
             if (!append_case(&tc)) {

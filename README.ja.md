@@ -108,7 +108,7 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
 
 リモートでのビルド、セルフテスト、コーパスツールの Python テスト 8 件は通過しました。最初の 1,000 ケースの UNIX ソケットスモークテストの直後に専用 Mac が応答しなくなったため、テスト結果と関連するパニックの有無は調査中です。この試行をスモークテスト成功や脆弱性の証拠として扱わないでください。
 
-実験段階の Mach ポートファザーは、自分のタスクに割り当てた受信権と送信権を使って状態遷移を試します。権限の割り当て、挿入、解放、破棄、再作成、サイズを制限したインラインまたは領域外（OOL）メッセージの送受信、キュー上限の設定、参照数の照会を組み合わせます。ポートスロットは最大 8 個で、ケースは 256 バイト、最大 24 ステップです。送受信の待機時間はゼロで、ケースごとにポートを片付けます。他のタスクのポートは対象にしません。専用 Mac がオフラインのため、この新しいファザーもまだ SSH 上でビルドもテストもしていません。
+実験段階の Mach ポートファザーは、自分のタスクに割り当てた受信権と送信権を使って状態遷移を試します。権限の割り当て、挿入、解放、破棄、再作成、サイズを制限したインラインデータ、領域外（OOL）メモリ、ポート記述子メッセージの送受信、キュー上限の設定、参照数の照会を組み合わせます。ファジング時に `--ool-ports` を付けると、自分のタスクで作成した最大 2 個のポート名を含む OOL ポート配列メッセージも生成します。このモードのセルフテストは `selftest --ool-ports` で別に実行し、対象側が配列を拒否した場合は送受信経路が未検証であると表示します。再実行はケースに保存されたモードに従います。ポートスロットは最大 8 個で、ケースは 256 バイト、最大 24 ステップです。送受信の待機時間はゼロで、ケースごとにポートを片付けます。他のタスクのポートは対象にしません。専用 Mac がオフラインのため、新しい v2 記述子モードはまだ SSH 上でビルドもテストもしていません。
 
 実行ごとに新しい作業ディレクトリを使ってください。ファザーは各ケースの実行前に `pending-machport-<PID>.case` を書き込み、観測できる新しい特徴を持つケースを `workdir/corpus/` に保存します。既定の `--checkpoint-every 1` は毎回そのファイルをディスクに同期します。64 や 256 など大きな値にすると処理量が増える可能性がありますが、パニックで中断された場合に最後の入力が失われることがあります。再実行時には保存済みのフィードバックと新しい結果を比較し、一致したかどうかを表示します。
 
@@ -116,10 +116,12 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
 ./build/odyssey-machport fuzz --duration 60 --workdir runs/machport-first
 ./build/odyssey-machport fuzz --duration 60 --checkpoint-every 64 \
   --seed-corpus runs/machport-first/corpus --workdir runs/machport-next
+./build/odyssey-machport fuzz --duration 60 --ool-ports \
+  --workdir runs/machport-ool-ports
 ./build/odyssey-machport replay --case PATH --workdir runs/machport-replay
 ```
 
-保存済みのスナップショットから再開するには、`scripts/machport-corpus.py` を使って新しい作業ディレクトリに取り込み、その `corpus/` を次の実行で読み取り専用の `--seed-corpus` に指定します。取り込みツールは 256 バイトのケース、ファイル名、フィードバック、ファイルの競合を検証し、`--expected-sha256` で既知のアーカイブのハッシュも確認できます。新しいスナップショットは `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz` で作成できます。Mach ポートのスナップショットはまだ提供していません。
+保存済みのスナップショットから再開するには、`scripts/machport-corpus.py` を使って新しい作業ディレクトリに取り込み、その `corpus/` を次の実行で読み取り専用の `--seed-corpus` に指定します。取り込みツールは旧 v1 と新 v2 の 256 バイトのケース、ファイル名、フィードバック、ファイルの競合を検証し、`--expected-sha256` で既知のアーカイブのハッシュも確認できます。既存の v1 ケースの再実行時の動作とハッシュは維持します。新しいスナップショットは `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz` で作成できます。Mach ポートのスナップショットはまだ提供していません。
 
 ```sh
 python3 scripts/machport-corpus.py import --archive ARCHIVE.tar.gz \
@@ -190,7 +192,16 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
 
 専用テスト Mac がオフラインのため、この機能のリモートでのビルドと検証はまだ完了していません。異なる出力や再確認された出力だけでは脆弱性を証明できません。
 
-`--selector-file` にセレクター番号を 1 行ずつ指定すると、呼び出しの 90% をその番号に集中し、残りで全範囲を探索します。入力サイズは一般的な構造体の長さを優先します。`profile --class CLASS --type N --selector-max 64` は 1 つのサービスに対する空入力の結果を記録し、各呼び出しの直前にセレクターを表示します。戻りコードの違いだけでセキュリティ上の問題とは判断しません。
+### 適応的なセレクター選択
+
+汎用 IOKit ファザーに `--adaptive-selectors` を指定すると、成功呼び出しや新しいステータス、確認済みの出力フィードバックを生んだセレクターに、より多くの呼び出しを割り当てます。開始時に既存コーパスの結果を読み込み、実行中はセレクターごとの統計を上限付きで更新します。各ワーカーの最終入力 5 件につき 1 件は設定されたセレクター範囲全体から一様に選び、セレクターファイル外も探索します。フラグを指定しない場合の既定の選択動作は維持されます。`scripts/campaign.py` も同じフラグを各対象の実行に渡します。この変更はソースのみで、専用 Mac でのビルド、性能測定、実行検証はまだ行っていません。
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv \
+  --per-target-seconds 60 --workers 2 --cycles 1 --adaptive-selectors
+```
+
+適応的な選択を無効にした場合、`--selector-file` にセレクター番号を 1 行ずつ指定すると、呼び出しの 90% をその番号に集中し、残りで全範囲を探索します。入力サイズは一般的な構造体の長さを優先します。`profile --class CLASS --type N --selector-max 64` は 1 つのサービスに対する空入力の結果を記録し、各呼び出しの直前にセレクターを表示します。戻りコードの違いだけでセキュリティ上の問題とは判断しません。
 
 停止し得るセレクターを切り分けるには、各呼び出しを別プロセスで実行します。タイムアウトしたプロセスを終了できない場合、実行器は停止し、そのセレクターと PID を記録します。
 
