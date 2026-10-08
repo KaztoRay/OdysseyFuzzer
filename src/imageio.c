@@ -195,7 +195,7 @@ static bool pwrite_all(int fd, const void *buffer, size_t len, off_t offset) {
 }
 
 static bool read_case(const char *path, image_case_t *tc) {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) return false;
     struct stat st;
     uint8_t header[CASE_HEADER];
@@ -535,7 +535,7 @@ static bool builtin_seeds(void) {
 
 static bool add_seed_file(const char *path) {
     if (seed_count >= MAX_SEEDS) return false;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) return false;
     struct stat st;
     image_case_t tc = {0};
@@ -837,6 +837,21 @@ static int selftest(void) {
                i, obs.type, obs.source, obs.thumbnail, obs.drawn);
         if (!obs.source || !obs.type || !obs.thumbnail || !obs.drawn)
             status = 1;
+    }
+    char scratch[] = "/tmp/odyssey-imageio-selftest.XXXXXX";
+    if (!mkdtemp(scratch)) status = 1;
+    else {
+        char fifo[PATH_MAX];
+        if (!path_join(fifo, sizeof(fifo), scratch, "blocked.case") ||
+            mkfifo(fifo, 0600)) status = 1;
+        else {
+            image_case_t candidate;
+            if (read_case(fifo, &candidate)) status = 1;
+            size_t saved_seed_count = seed_count;
+            if (add_seed_file(fifo) || seed_count != saved_seed_count) status = 1;
+            if (unlink(fifo)) status = 1;
+        }
+        if (rmdir(scratch)) status = 1;
     }
     decoder_release(&decoder);
     release_cases();

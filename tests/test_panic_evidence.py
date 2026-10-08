@@ -70,6 +70,55 @@ class PanicEvidenceTests(unittest.TestCase):
         self.addCleanup(connection.close)
         return result, connection
 
+    def test_nonfinite_collection_window_is_rejected(self) -> None:
+        result = subprocess.run([sys.executable, str(COLLECT), str(self.base),
+                                 "--since", "nan"], capture_output=True,
+                                text=True, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("finite timestamps", result.stderr)
+        out_of_range = subprocess.run([sys.executable, str(COLLECT), str(self.base),
+                                       "--since", "1e100"], capture_output=True,
+                                      text=True, check=False)
+        self.assertEqual(out_of_range.returncode, 2)
+        self.assertIn("supported date range", out_of_range.stderr)
+
+    def test_fifo_and_symlink_evidence_is_rejected_without_blocking(self) -> None:
+        run = create_run(self.base, "special-paths", self.now - 100)
+        regular = create_report(self.reports, "Kernel-regular.panic", "panic report",
+                                self.now - 20)
+        os.mkfifo(self.reports / "Kernel-fifo.panic")
+        (self.reports / "Kernel-link.panic").symlink_to(regular)
+        os.mkfifo(run / "pending-fifo.case")
+        completed = subprocess.run([sys.executable, str(COLLECT), str(run),
+                                    "--reports-dir", str(self.reports)],
+                                   capture_output=True, text=True, check=False,
+                                   timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        manifest = json.loads((run / "panics/manifest.json").read_text())
+        self.assertEqual(len(manifest["reports"]), 1)
+        self.assertEqual(len(manifest["last_pending_cases"]), 0)
+        self.assertEqual(len(manifest["collection_errors"]), 3)
+        self.assertTrue(all("not a regular file" in error for error in
+                            manifest["collection_errors"]))
+
+    def test_existing_fifo_manifest_is_preserved_with_an_error_record(self) -> None:
+        run = create_run(self.base, "fifo-manifest", self.now - 100)
+        panics = run / "panics"
+        panics.mkdir()
+        alias = panics / "manifest.json"
+        os.mkfifo(alias)
+        completed = subprocess.run([sys.executable, str(COLLECT), str(run),
+                                    "--reports-dir", str(self.reports)],
+                                   capture_output=True, text=True, check=False,
+                                   timeout=30)
+        self.assertEqual(completed.returncode, 1)
+        self.assertTrue(alias.is_fifo())
+        immutable = list((panics / "collections").glob("*/manifest.json"))
+        self.assertEqual(len(immutable), 1)
+        manifest = json.loads(immutable[0].read_text())
+        self.assertTrue(any("existing manifest path is not a regular file" in
+                            error for error in manifest["collection_errors"]))
+
     def test_repeated_collection_keeps_original_manifest_and_input(self) -> None:
         run = create_run(self.base, "run", self.now - 100)
         pending = create_report(run, "pending-surface-0.case", "first input", self.now - 40)

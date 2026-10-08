@@ -45,7 +45,7 @@ def save_bytes(path: Path, contents: bytes) -> None:
         try:
             os.link(temporary, path)
         except FileExistsError:
-            if path.read_bytes() != contents:
+            if stable_read(path, len(contents)) != contents:
                 raise ValueError(f"evidence filename collision: {path}")
     finally:
         temporary.unlink(missing_ok=True)
@@ -128,16 +128,58 @@ def crash_fingerprint(report: bytes, suffix: str) -> tuple[str, str]:
     return exact, "exact_report"
 
 
+def _read_up_to(fd: int, amount: int) -> bytes:
+    chunks = []
+    while amount > 0:
+        chunk = os.read(fd, min(amount, 65536))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        amount -= len(chunk)
+    return b"".join(chunks)
+
+
+def _unchanged(before: os.stat_result, after: os.stat_result) -> bool:
+    return (before.st_dev, before.st_ino, before.st_mtime_ns,
+            before.st_ctime_ns, before.st_size) == (
+            after.st_dev, after.st_ino, after.st_mtime_ns,
+            after.st_ctime_ns, after.st_size)
+
+
+def _stable_read(path: Path, limit: int, suffix: str | None = None
+                 ) -> tuple[bytes | None, os.stat_result]:
+    """Use one nonblocking, no-follow descriptor for filtering and copying."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("evidence path is not a regular file")
+        if suffix is not None:
+            prefix_length = min(before.st_size, 262144)
+            prefix = _read_up_to(fd, prefix_length)
+            if (len(prefix) != prefix_length or
+                    not _unchanged(before, os.fstat(fd))):
+                raise ValueError("file changed while being read")
+            if process_name(prefix, suffix) != PROCESS:
+                return None, before
+        else:
+            prefix = b""
+        if before.st_size > limit:
+            raise ValueError(f"file exceeds {limit} byte evidence limit")
+        contents = prefix + _read_up_to(fd, limit + 1 - len(prefix))
+        if len(contents) > limit:
+            raise ValueError(f"file exceeds {limit} byte evidence limit")
+        if len(contents) != before.st_size or not _unchanged(before, os.fstat(fd)):
+            raise ValueError("file changed while being read")
+        return contents, before
+    finally:
+        os.close(fd)
+
+
 def stable_read(path: Path, limit: int) -> bytes:
-    before = path.stat()
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError("evidence path is not a regular file")
-    if before.st_size > limit:
-        raise ValueError(f"file exceeds {limit} byte evidence limit")
-    contents = path.read_bytes()
-    after = path.stat()
-    if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
-        raise ValueError("file changed while being read")
+    contents, _ = _stable_read(path, limit)
+    if contents is None:
+        raise ValueError("evidence path has no readable contents")
     return contents
 
 
@@ -155,19 +197,37 @@ def main() -> int:
     marker = run_dir / "run-start"
     if not run_dir.is_dir() or not marker.is_file():
         parser.error("run directory with run-start is required")
-    marker_bytes = stable_read(marker, 65536)
+    try:
+        marker_bytes, marker_stat = _stable_read(marker, 65536)
+    except (OSError, ValueError) as exc:
+        parser.error(f"run-start cannot be read safely: {exc}")
+    if marker_bytes is None:
+        parser.error("run-start has no readable contents")
     run_info = dict(line.split("=", 1) for line in
                     marker_bytes.decode("utf-8", errors="replace").splitlines()
                     if "=" in line)
     if run_info.get("harness") != "imageio":
         parser.error("run marker does not identify the ImageIO harness")
-    since = args.since if args.since is not None else marker.stat().st_mtime
+    since = args.since if args.since is not None else marker_stat.st_mtime
     end = run_dir / "run-end"
     until = args.until
-    if until is None and end.is_file() and end.stat().st_mtime > since:
-        until = end.stat().st_mtime
+    if until is None:
+        try:
+            end_stat = end.lstat()
+        except FileNotFoundError:
+            end_stat = None
+        if end_stat is not None and not stat.S_ISREG(end_stat.st_mode):
+            parser.error("run-end must be a regular file")
+        if end_stat is not None and end_stat.st_mtime > since:
+            until = end_stat.st_mtime
     if until is not None and until <= since:
         parser.error("--until must be after --since")
+    try:
+        utc(since)
+        if until is not None:
+            utc(until)
+    except (OverflowError, OSError, ValueError):
+        parser.error("collection timestamps are outside the supported date range")
 
     root = run_dir / "userland-crashes"
     reports_out, inputs_out = root / "reports", root / "inputs"
@@ -186,22 +246,25 @@ def main() -> int:
             continue
         for report in sorted((*directory.glob("*.crash"), *directory.glob("*.ips"))):
             try:
-                stamp = report.stat().st_mtime
+                before = report.lstat()
+                stamp = before.st_mtime
                 if stamp < since or (until is not None and stamp >= until):
                     continue
-                with report.open("rb") as source:
-                    prefix = source.read(262144)
-                if process_name(prefix, report.suffix.lower()) != PROCESS:
+                if not stat.S_ISREG(before.st_mode):
+                    raise ValueError("report path is not a regular file")
+                contents, copied_stat = _stable_read(report, MAX_REPORT,
+                                                      report.suffix.lower())
+                if contents is None:
                     continue
-                contents = stable_read(report, MAX_REPORT)
-                if process_name(contents, report.suffix.lower()) != PROCESS:
+                stamp = copied_stat.st_mtime
+                if stamp < since or (until is not None and stamp >= until):
                     continue
                 digest = hashlib.sha256(contents).hexdigest()
                 if digest in seen:
                     continue
-                seen.add(digest)
                 destination = reports_out / f"{digest}{report.suffix.lower()}"
                 save_bytes(destination, contents)
+                seen.add(digest)
                 fingerprint, strength = crash_fingerprint(contents,
                                                           report.suffix.lower())
                 reports.append({"source": str(report), "copy": str(destination),
@@ -212,10 +275,18 @@ def main() -> int:
                 errors.append(f"{report}: {exc}")
     for case in sorted(run_dir.glob("pending-imageio-*.case")):
         try:
-            stamp = case.stat().st_mtime
+            before = case.lstat()
+            stamp = before.st_mtime
             if stamp < since or (until is not None and stamp >= until):
                 continue
-            contents = stable_read(case, MAX_INPUT)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("pending case path is not a regular file")
+            contents, copied_stat = _stable_read(case, MAX_INPUT)
+            if contents is None:
+                raise ValueError("pending case has no readable contents")
+            stamp = copied_stat.st_mtime
+            if stamp < since or (until is not None and stamp >= until):
+                continue
             digest = hashlib.sha256(contents).hexdigest()
             destination = inputs_out / f"{digest}.case"
             save_bytes(destination, contents)
@@ -228,7 +299,7 @@ def main() -> int:
     manifest = {
         "collection_id": collection_id,
         "run_id": hashlib.sha256((str(run_dir) + "\n" +
-                                  str(marker.stat().st_mtime_ns) + "\n" +
+                                  str(marker_stat.st_mtime_ns) + "\n" +
                                   hashlib.sha256(marker_bytes).hexdigest()).encode()).hexdigest(),
         "collected_at_utc": datetime.now(timezone.utc).isoformat(),
         "process": PROCESS, "run": run_info,

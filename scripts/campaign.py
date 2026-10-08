@@ -36,6 +36,11 @@ def close_run_window(directory: Path, status: int) -> None:
         marker.write(f"ended={int(datetime.now(timezone.utc).timestamp())}\nstatus={status}\n")
         marker.flush()
         os.fsync(marker.fileno())
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def read_log_tail(path: Path, limit: int = 128 * 1024) -> str:
@@ -232,6 +237,7 @@ def main() -> int:
     history = recent_history(args.root, ordered_targets, args.per_target_seconds) \
         if args.adaptive_targets else {}
     cycle = 0
+    had_failure = False
     try:
         while args.cycles == 0 or cycle < args.cycles:
             cycle += 1
@@ -272,7 +278,14 @@ def main() -> int:
                         status = proc.wait(timeout=args.per_target_seconds + 15)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        status = proc.wait()
+                        try:
+                            status = proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            log.write(f"STUCK: pid={proc.pid} remained after SIGKILL; "
+                                      "run-end intentionally absent\n")
+                            print(f"Target process {proc.pid} is still running after SIGKILL; "
+                                  f"stop campaign and inspect {directory}", file=sys.stderr)
+                            return 1
                         timed_out = True
                         log.write("TIMEOUT: process did not finish; inspect pending cases and stop campaign\n")
                     except KeyboardInterrupt:
@@ -281,14 +294,20 @@ def main() -> int:
                             status = proc.wait(timeout=10)
                         except subprocess.TimeoutExpired:
                             proc.kill()
-                            status = proc.wait()
+                            try:
+                                status = proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                print(f"Target process {proc.pid} is still running after SIGKILL; "
+                                      f"inspect {directory}", file=sys.stderr)
                         raise
                     finally:
-                        close_run_window(directory, proc.returncode if proc.returncode is not None else 1)
+                        if proc.returncode is not None:
+                            close_run_window(directory, proc.returncode)
                 if timed_out:
                     print(f"Timed out at {directory}; stopped to preserve evidence", file=sys.stderr)
                     return 1
                 if status:
+                    had_failure = True
                     print(f"target failed with status {status}: {directory}", file=sys.stderr)
                 elif args.adaptive_targets:
                     try:
@@ -303,7 +322,8 @@ def main() -> int:
                         del recent[:-4]
     except KeyboardInterrupt:
         print("Stopped", file=sys.stderr)
-    return 0
+        return 130
+    return 1 if had_failure else 0
 
 
 if __name__ == "__main__":

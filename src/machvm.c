@@ -248,8 +248,16 @@ static bool valid_case(const machvm_case_t *tc) {
 }
 
 static bool read_case(const char *path, machvm_case_t *tc) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size != (off_t)sizeof(*tc)) {
+        close(fd);
+        return false;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return false; }
     bool ok = fread(tc, 1, sizeof(*tc), f) == sizeof(*tc) && fgetc(f) == EOF;
     if (fclose(f)) ok = false;
     return ok && valid_case(tc);
@@ -339,6 +347,8 @@ static save_status_t save_case(const config_t *cfg, const machvm_case_t *tc) {
     machvm_case_t existing;
     return lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
         read_case(path, &existing) &&
+        existing.feedback == (existing.version == 1 ?
+            feedback_hash_v1(&existing.result) : feedback_hash(&existing.result)) &&
         existing.step_count == tc->step_count &&
         memcmp(existing.steps, tc->steps,
                tc->step_count * sizeof(step_t)) == 0 ?
@@ -367,6 +377,7 @@ static void load_corpus_directory(const char *directory) {
     if (entry_count > 1)
         qsort(entries, (size_t)entry_count, sizeof(*entries), compare_dirent_names);
     for (int i = 0; i < entry_count; i++) {
+        if (corpus_count >= MAX_CASES) break;
         const struct dirent *entry = entries[i];
         size_t len = strlen(entry->d_name);
         if (len < 6 || strcmp(entry->d_name + len - 5, ".case")) continue;
@@ -387,10 +398,11 @@ static void load_corpus_directory(const char *directory) {
         tc.version = CASE_VERSION;
         tc.feedback = feedback_hash(&tc.result);
         if (seen_has(input_seen, ih) || seen_has(feedback_seen, tc.feedback)) continue;
-        seen_add(input_seen, ih);
-        seen_add(feedback_seen, tc.feedback);
-        if (has_new_feature(&tc.result) && append_case(&tc))
+        if (has_new_feature(&tc.result) && append_case(&tc)) {
+            seen_add(input_seen, ih);
+            seen_add(feedback_seen, tc.feedback);
             mark_features(&tc.result);
+        }
     }
     for (int i = 0; i < entry_count; i++) free(entries[i]);
     free(entries);
@@ -607,6 +619,20 @@ static bool execute_case(machvm_case_t *tc) {
     return cleaned;
 }
 
+/* A pending case has no saved result. Compare all result fields because the
+   v1 feedback hash intentionally omitted several common error categories. */
+static int replay_case(machvm_case_t *tc) {
+    uint64_t saved_feedback = tc->feedback;
+    result_t saved_result = tc->result;
+    uint32_t saved_version = tc->version;
+    if (!execute_case(tc)) return -1;
+    if (!saved_feedback) return 0;
+    uint64_t comparable_feedback = saved_version == 1 ?
+        feedback_hash_v1(&tc->result) : tc->feedback;
+    return saved_feedback == comparable_feedback &&
+        memcmp(&saved_result, &tc->result, sizeof(saved_result)) == 0 ? 1 : 2;
+}
+
 static void add_step(machvm_case_t *tc, uint8_t action, uint8_t target,
                      uint8_t other, uint8_t option, uint32_t value) {
     if (tc->step_count >= MAX_STEPS) return;
@@ -773,6 +799,28 @@ static int selftest(void) {
     if (pending_fd >= 0 && close(pending_fd)) ok = false;
     if (ok) ok = read_case(pending, &loaded) &&
         memcmp(&tc, &loaded, sizeof(tc)) == 0;
+    if (ok) {
+        char link_path[PATH_MAX];
+        ok = path_join(link_path, sizeof(link_path), path, "symlink.case");
+        if (ok) {
+            ok = symlink(pending, link_path) == 0;
+            if (ok) {
+                ok = !read_case(link_path, &loaded);
+                unlink(link_path);
+            }
+        }
+    }
+    if (ok) {
+        char fifo_path[PATH_MAX];
+        ok = path_join(fifo_path, sizeof(fifo_path), path, "fifo.case");
+        if (ok) {
+            ok = mkfifo(fifo_path, 0600) == 0;
+            if (ok) {
+                ok = !read_case(fifo_path, &loaded);
+                unlink(fifo_path);
+            }
+        }
+    }
     if (ok) ok = execute_case(&tc) &&
         (tc.result.allocated & 1U) && (tc.result.protected & 1U) &&
         (tc.result.inherited & 1U) && (tc.result.remapped & 2U) &&
@@ -784,6 +832,18 @@ static int selftest(void) {
         load_corpus(&cfg);
         ok = corpus_count == 1 && seen_has(feedback_seen, tc.feedback) &&
             seen_has(input_seen, input_hash(&tc)) && !has_new_feature(&tc.result);
+    }
+    if (ok) {
+        machvm_case_t replayed = tc;
+        ok = replay_case(&replayed) == 1;
+        replayed = tc;
+        replayed.feedback = 0;
+        if (ok) ok = replay_case(&replayed) == 0;
+        replayed = tc;
+        replayed.version = 1;
+        replayed.feedback = feedback_hash_v1(&replayed.result);
+        replayed.result.errors ^= ERROR_INVALID_ADDRESS;
+        if (ok) ok = replay_case(&replayed) == 2;
     }
     print_result(&tc);
     release_corpus();
@@ -879,16 +939,19 @@ int main(int argc, char **argv) {
         }
         uint32_t saved_version = tc.version;
         uint64_t saved_feedback = tc.feedback;
-        if (!execute_case(&tc)) { fprintf(stderr, "VM cleanup failed\n"); return 1; }
+        int replay_status = replay_case(&tc);
+        if (replay_status < 0) {
+            fprintf(stderr, "VM cleanup failed\n"); return 1;
+        }
         uint64_t comparable_feedback = saved_version == 1 ?
             feedback_hash_v1(&tc.result) : tc.feedback;
-        bool matched = saved_feedback == comparable_feedback;
         printf("saved_version=%u saved_feedback=%016" PRIx64
                " replay_feedback=%016" PRIx64 " match=%s ",
                saved_version, saved_feedback, comparable_feedback,
-               matched ? "yes" : "no");
+               replay_status == 0 ? "unavailable" :
+               (replay_status == 1 ? "yes" : "no"));
         print_result(&tc);
-        return matched ? 0 : 3;
+        return replay_status == 2 ? 3 : 0;
     }
     if (!write_run_marker(&cfg, "run-start", 0)) {
         fprintf(stderr, "cannot create run-start; use a fresh workdir\n");

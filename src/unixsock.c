@@ -251,8 +251,18 @@ static bool valid_case(const unixsock_case_t *tc) {
 }
 
 static bool read_case(const char *path, unixsock_case_t *tc) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
+    /* A corpus entry or replay path may be a FIFO or a symlink. Opening a
+       FIFO normally can block before we ever get to validate its contents. */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size != (off_t)sizeof(*tc)) {
+        close(fd);
+        return false;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return false; }
     bool ok = fread(tc, 1, sizeof(*tc), f) == sizeof(*tc) && fgetc(f) == EOF;
     if (fclose(f)) ok = false;
     return ok && valid_case(tc);
@@ -695,6 +705,18 @@ static bool execute_case(unixsock_case_t *tc) {
     return true;
 }
 
+/* Pending inputs have no recorded observation to compare against. */
+static int replay_case(unixsock_case_t *tc, bool *stored_feedback_valid) {
+    uint64_t saved_feedback = tc->feedback;
+    result_t saved_result = tc->result;
+    *stored_feedback_valid = saved_feedback != 0 &&
+        saved_feedback == feedback_hash(&saved_result, tc->version, tc->reserved);
+    if (!execute_case(tc)) return -1;
+    if (!saved_feedback) return 0;
+    return *stored_feedback_valid && saved_feedback == tc->feedback &&
+        memcmp(&saved_result, &tc->result, sizeof(saved_result)) == 0 ? 1 : 2;
+}
+
 static bool add_step(unixsock_case_t *tc, unsigned action, unsigned target,
                      unsigned option, unsigned length, uint32_t value) {
     if (tc->step_count >= MAX_STEPS) return false;
@@ -828,8 +850,39 @@ static int selftest(void) {
     if (pending_fd >= 0 && close(pending_fd)) ok = false;
     if (ok) ok = read_case(pending, &loaded) &&
         memcmp(&tc, &loaded, sizeof(tc)) == 0;
+    if (ok) {
+        char fifo_path[PATH_MAX];
+        bool created = path_join(fifo_path, sizeof(fifo_path), path,
+                                 "blocked.case") && mkfifo(fifo_path, 0600) == 0;
+        ok = created;
+        if (created) {
+            ok = !read_case(fifo_path, &loaded);
+            if (unlink(fifo_path)) ok = false;
+        }
+    }
+    if (ok) {
+        char alias_path[PATH_MAX];
+        bool created = path_join(alias_path, sizeof(alias_path), path,
+                                 "alias.case") && symlink(pending, alias_path) == 0;
+        ok = created;
+        if (created) {
+            ok = !read_case(alias_path, &loaded);
+            if (unlink(alias_path)) ok = false;
+        }
+    }
     if (ok) ok = execute_case(&tc) && (tc.result.send_ok & (1U << 1)) &&
         (tc.result.recv_ok & (1U << 4)) && (tc.result.rights & (1U << 1));
+    if (ok) {
+        unixsock_case_t replayed = tc;
+        bool saved_valid = false;
+        ok = replay_case(&replayed, &saved_valid) == 1 && saved_valid;
+        replayed = tc;
+        replayed.feedback = tc.feedback == 1 ? 2 : 1;
+        if (ok) ok = replay_case(&replayed, &saved_valid) == 2 && !saved_valid;
+        replayed = tc;
+        replayed.feedback = 0;
+        if (ok) ok = replay_case(&replayed, &saved_valid) == 0 && !saved_valid;
+    }
     if (ok) ok = save_case(&cfg, &tc) == SAVE_NEW &&
         save_case(&cfg, &tc) == SAVE_EXISTS;
     unixsock_case_t optin = tc;
@@ -964,8 +1017,21 @@ int main(int argc, char **argv) {
         if (!read_case(case_path, &tc)) {
             fprintf(stderr, "invalid case: %s\n", case_path); return 1;
         }
-        if (!execute_case(&tc)) { perror("unixsock setup"); return 1; }
-        print_result(&tc); return 0;
+        uint64_t stored_feedback = tc.feedback;
+        bool stored_feedback_valid = false;
+        int replay_status = replay_case(&tc, &stored_feedback_valid);
+        if (replay_status < 0) { perror("unixsock setup"); return 1; }
+        print_result(&tc);
+        if (stored_feedback) {
+            printf("stored_feedback=%016" PRIx64 " stored_feedback_valid=%s "
+                   "feedback_match=%s\n", stored_feedback,
+                   stored_feedback_valid ? "yes" : "no",
+                   !stored_feedback_valid ? "invalid_stored" :
+                   replay_status == 1 ? "yes" : "no");
+        } else {
+            puts("stored_feedback=none feedback_match=unavailable");
+        }
+        return replay_status == 2 ? 3 : 0;
     }
     if (!write_run_marker(&cfg, "run-start", 0)) {
         fprintf(stderr, "cannot create run-start; use a fresh workdir "

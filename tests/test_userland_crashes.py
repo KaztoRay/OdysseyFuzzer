@@ -38,6 +38,14 @@ class UserlandCrashEvidenceTests(unittest.TestCase):
                                    text=True, check=False)
         self.assertEqual(completed.returncode, 2)
         self.assertIn("finite timestamps", completed.stderr)
+        with tempfile.TemporaryDirectory() as temporary:
+            run = Path(temporary)
+            (run / "run-start").write_text("harness=imageio\n")
+            out_of_range = subprocess.run([sys.executable, str(SCRIPT), str(run),
+                                           "--since", "1e100"], capture_output=True,
+                                          text=True, check=False)
+            self.assertEqual(out_of_range.returncode, 2)
+            self.assertIn("supported date range", out_of_range.stderr)
 
     def test_distinct_addresses_share_only_a_stable_three_frame_signature(self) -> None:
         first = report("odyssey-imageio", "0x100001234").encode()
@@ -107,6 +115,33 @@ class UserlandCrashEvidenceTests(unittest.TestCase):
             self.assertEqual(len(manifest["last_pending_cases"]), 1)
             self.assertEqual(Path(manifest["last_pending_cases"][0]["copy"]).read_bytes(),
                              b"OIMG-test-input")
+
+    def test_fifo_and_symlink_reports_are_rejected_without_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run = root / "run"
+            run.mkdir()
+            marker = run / "run-start"
+            marker.write_text("class=ImageIOUserland\nharness=imageio\n")
+            reports = root / "reports"
+            reports.mkdir()
+            regular = reports / "odyssey-imageio.crash"
+            regular.write_text(report("odyssey-imageio", "0x100001234"))
+            os.mkfifo(reports / "odyssey-imageio-fifo.crash")
+            (reports / "odyssey-imageio-link.crash").symlink_to(regular)
+            os.mkfifo(run / "pending-imageio-42.case")
+            os.utime(marker, (time.time() - 100, time.time() - 100))
+            completed = subprocess.run([sys.executable, str(SCRIPT), str(run),
+                                        "--reports-dir", str(reports)],
+                                       capture_output=True, text=True, check=False,
+                                       timeout=30)
+            self.assertEqual(completed.returncode, 1, completed.stderr)
+            manifest = json.loads((run / "userland-crashes/manifest.json").read_text())
+            self.assertEqual(len(manifest["reports"]), 1)
+            self.assertEqual(len(manifest["last_pending_cases"]), 0)
+            self.assertEqual(len(manifest["collection_errors"]), 3)
+            self.assertTrue(all("not a regular file" in error for error in
+                                manifest["collection_errors"]))
 
 
 if __name__ == "__main__":

@@ -44,9 +44,10 @@ def main() -> int:
         for member in archive:
             if member.isdir() and member.name in ("corpus", "corpus/"):
                 continue
+            name = Path(member.name).name
             if not member.isfile() or not CASE_NAME.fullmatch(member.name) or \
                     member.size not in (312, 328) or len(cases) >= MAX_FILES or \
-                    member.name in cases:
+                    name in cases:
                 parser.error(f"unexpected archive member: {member.name}")
             stream = archive.extractfile(member)
             if stream is None:
@@ -55,9 +56,9 @@ def main() -> int:
             if len(data) != member.size:
                 parser.error(f"invalid case size: {member.name}")
             magic, version = struct.unpack_from("<II", data)
-            if magic != CASE_MAGIC or version not in (1, 2):
+            if magic != CASE_MAGIC or (version, len(data)) not in ((1, 312), (2, 328)):
                 parser.error(f"invalid case header: {member.name}")
-            cases[Path(member.name).name] = data
+            cases[name] = data
     if expected_count is not None and len(cases) != expected_count:
         parser.error("archive case count does not match manifest")
     destination = args.workdir.resolve() / "corpus"

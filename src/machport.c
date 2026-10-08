@@ -321,11 +321,31 @@ static bool valid_case(const machport_case_t *tc) {
     return true;
 }
 
+static bool read_exact(int fd, void *data, size_t size) {
+    uint8_t *p = data;
+    while (size) {
+        ssize_t n = read(fd, p, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
 static bool read_case(const char *path, machport_case_t *tc) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    bool ok = fread(tc, 1, sizeof(*tc), f) == sizeof(*tc) && fgetc(f) == EOF;
-    if (fclose(f)) ok = false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size == (off_t)sizeof(*tc);
+    if (ok) ok = read_exact(fd, tc, sizeof(*tc));
+    if (ok) {
+        struct stat after;
+        ok = fstat(fd, &after) == 0 && S_ISREG(after.st_mode) &&
+            after.st_size == st.st_size;
+    }
+    if (close(fd)) ok = false;
     return ok && valid_case(tc);
 }
 
@@ -1151,6 +1171,31 @@ static int selftest(bool allow_ool_ports) {
     if (pending_fd >= 0 && close(pending_fd)) ok = false;
     if (ok) ok = read_case(pending, &loaded) &&
         memcmp(&tc, &loaded, sizeof(tc)) == 0;
+    if (ok) {
+        char symlink_path[PATH_MAX], fifo_path[PATH_MAX];
+        ok = path_join(symlink_path, sizeof(symlink_path), path, "linked.case") &&
+            path_join(fifo_path, sizeof(fifo_path), path, "pipe.case");
+        if (ok) {
+            if (symlink(pending, symlink_path)) ok = false;
+            else {
+                if (read_case(symlink_path, &loaded)) ok = false;
+                unlink(symlink_path);
+            }
+            if (mkfifo(fifo_path, 0600)) ok = false;
+            else {
+                if (read_case(fifo_path, &loaded)) ok = false;
+                unlink(fifo_path);
+            }
+            int append_fd = open(pending, O_WRONLY | O_APPEND);
+            if (append_fd < 0) ok = false;
+            else {
+                const uint8_t extra = 0;
+                if (!write_all(append_fd, &extra, sizeof(extra))) ok = false;
+                if (close(append_fd)) ok = false;
+            }
+            if (read_case(pending, &loaded)) ok = false;
+        }
+    }
     if (ok) ok = execute_case(&tc) && (tc.result.sent & 1U) &&
         (tc.result.received & 1U) && tc.feedback == feedback_hash(&tc);
     if (ok) ok = save_case(&cfg, &tc) == SAVE_NEW &&
@@ -1339,13 +1384,13 @@ int main(int argc, char **argv) {
         if (!execute_case(&tc)) {
             fprintf(stderr, "port cleanup failed\n"); return 1;
         }
-        bool matched = saved_feedback == tc.feedback &&
+        bool matched = saved_feedback != 0 && saved_feedback == tc.feedback &&
             memcmp(&saved_result, &tc.result, sizeof(saved_result)) == 0;
         printf("saved_feedback=%016" PRIx64 " replay_feedback=%016" PRIx64
                " match=%s ", saved_feedback, tc.feedback,
-               matched ? "yes" : "no");
+               !saved_feedback ? "unavailable" : matched ? "yes" : "no");
         print_result(&tc);
-        return matched ? 0 : 3;
+        return !saved_feedback || matched ? 0 : 3;
     }
     if (!prepare_workdir(&cfg)) { perror("workdir"); return 1; }
     if (!write_run_marker(&cfg, "run-start", 0)) {

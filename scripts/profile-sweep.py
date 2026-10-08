@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -21,7 +22,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if not (0 <= args.start < args.end <= 65536 and 0 <= args.type <= 255
-            and args.timeout > 0):
+            and math.isfinite(args.timeout) and args.timeout > 0):
         parser.error("invalid range")
     binary = args.binary.resolve()
     if not binary.is_file():

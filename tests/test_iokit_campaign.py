@@ -129,6 +129,77 @@ print('fake run completed')
                 self.assertEqual(manifest["attribution"]["status"], "bounded_time_window")
                 self.assertEqual(manifest["validation_status"], "no_panic_report")
 
+    def test_stuck_child_does_not_close_evidence_window(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "fake-fuzzer"
+            binary.write_text("placeholder")
+            targets = root / "targets.tsv"
+            targets.write_text("MockService\t0\tMockName\n")
+            output = root / "campaign"
+
+            class StuckProcess:
+                pid = 12345
+                returncode = None
+
+                def wait(self, timeout: int) -> int:
+                    raise subprocess.TimeoutExpired("fake-fuzzer", timeout)
+
+                def kill(self) -> None:
+                    pass
+
+            def start_stuck(command: list[str], **_kwargs: object) -> StuckProcess:
+                run = Path(command[command.index("--workdir") + 1])
+                (run / "run-start").write_text("started=1\n")
+                return StuckProcess()
+
+            argv = ["campaign.py", "--binary", str(binary), "--targets",
+                    str(targets), "--root", str(output), "--cycles", "1",
+                    "--per-target-seconds", "1"]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(campaign.subprocess, "Popen",
+                                      side_effect=start_stuck), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(campaign.main(), 1)
+            run = next((campaign.run_dir(output, "MockService", 0,
+                                         "MockName") / "runs").iterdir())
+            self.assertFalse((run / "run-end").exists())
+            self.assertIn("STUCK:", (run / "campaign.log").read_text())
+
+    def test_failed_target_propagates_failure_after_preserving_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "fake-fuzzer"
+            binary.write_text("placeholder")
+            targets = root / "targets.tsv"
+            targets.write_text("MockService\t0\tMockName\n")
+            output = root / "campaign"
+
+            class FailedProcess:
+                returncode = 7
+
+                def wait(self, timeout: int) -> int:
+                    return self.returncode
+
+            def start_failed(command: list[str], **_kwargs: object) -> FailedProcess:
+                run = Path(command[command.index("--workdir") + 1])
+                (run / "run-start").write_text("started=1\n")
+                return FailedProcess()
+
+            argv = ["campaign.py", "--binary", str(binary), "--targets",
+                    str(targets), "--root", str(output), "--cycles", "1",
+                    "--per-target-seconds", "1"]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(campaign.subprocess, "Popen",
+                                      side_effect=start_failed), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(campaign.main(), 1)
+            run = next((campaign.run_dir(output, "MockService", 0,
+                                         "MockName") / "runs").iterdir())
+            self.assertIn("status=7", (run / "run-end").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -123,7 +123,9 @@ static bool make_dir(const char *path) {
         if (mkdir(tmp, 0700) && errno != EEXIST) return false;
         *p = '/';
     }
-    return mkdir(tmp, 0700) == 0 || errno == EEXIST;
+    if (mkdir(tmp, 0700) && errno != EEXIST) return false;
+    struct stat st;
+    return stat(tmp, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static bool write_all(int fd, const void *data, size_t size) {
@@ -135,6 +137,49 @@ static bool write_all(int fd, const void *data, size_t size) {
         p += n; size -= (size_t)n;
     }
     return true;
+}
+
+static bool duration_fits_ms(uint64_t seconds) {
+    return seconds <= UINT64_MAX / UINT64_C(1000);
+}
+
+static bool sync_directory(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    return ok;
+}
+
+static int open_pending(const char *path, const char *directory) {
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) return -1;
+    if (!sync_directory(directory)) {
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+    return fd;
+}
+
+static bool write_run_end(const config_t *cfg, int status) {
+    char path[1200], contents[96];
+    int path_len = snprintf(path, sizeof(path), "%s/run-end", cfg->workdir);
+    int len = snprintf(contents, sizeof(contents), "ended=%lld\nstatus=%d\n",
+        (long long)time(NULL), status);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path) ||
+        len < 0 || (size_t)len >= sizeof(contents)) return false;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return false;
+    bool ok = write_all(fd, contents, (size_t)len) && fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    if (ok) {
+        int dirfd = open(cfg->workdir, O_RDONLY);
+        if (dirfd < 0) ok = false;
+        else { ok = fsync(dirfd) == 0; if (close(dirfd)) ok = false; }
+    }
+    if (!ok) unlink(path);
+    return ok;
 }
 
 static bool valid_case(const surface_case_t *tc) {
@@ -152,16 +197,36 @@ static bool valid_case(const surface_case_t *tc) {
         offset + (row + plane_row) * tc->height <= MAX_ALLOC;
 }
 
+static bool read_exact(int fd, void *data, size_t size) {
+    uint8_t *p = data;
+    while (size) {
+        ssize_t n = read(fd, p, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
 static bool read_case(const char *path, surface_case_t *tc) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    const off_t old_size = (off_t)offsetof(surface_case_t, result_flags);
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        (st.st_size == (off_t)sizeof(*tc) || st.st_size == old_size);
     memset(tc, 0, sizeof(*tc));
-    size_t size = fread(tc, 1, sizeof(*tc), f);
-    bool old = size == offsetof(surface_case_t, result_flags) && tc->version == 1;
-    bool ok = (size == sizeof(*tc) || old) && fgetc(f) == EOF;
+    if (ok) ok = read_exact(fd, tc, (size_t)st.st_size);
+    if (ok) {
+        struct stat after;
+        ok = fstat(fd, &after) == 0 && S_ISREG(after.st_mode) &&
+            after.st_size == st.st_size;
+    }
+    bool old = ok && st.st_size == old_size && tc->version == 1;
     if (old) tc->version = CASE_VERSION;
-    ok = ok && valid_case(tc);
-    fclose(f);
+    ok = ok && (st.st_size != old_size || old) && valid_case(tc);
+    if (close(fd)) ok = false;
     return ok;
 }
 
@@ -626,7 +691,10 @@ int main(int argc, char **argv) {
         }
         if (opt == 'f') { case_path = optarg; continue; }
         if (!number(optarg, &n)) return 2;
-        if (opt == 'd') { cfg.duration = n; duration_set = true; }
+        if (opt == 'd') {
+            if (!duration_fits_ms(n)) return 2;
+            cfg.duration = n; duration_set = true;
+        }
         else if (opt == 'i') { cfg.iterations = n; iterations_set = true; }
         else if (opt == 's') cfg.seed = n;
         else if (opt == 'c') { if (n < 1 || n > 1000000) return 2; cfg.checkpoint_every = (uint32_t)n; }
@@ -636,6 +704,8 @@ int main(int argc, char **argv) {
     }
     rng_state = mix(cfg.seed);
     if (!strcmp(argv[1], "selftest")) {
+        if (!duration_fits_ms(UINT64_MAX / UINT64_C(1000)) ||
+            duration_fits_ms(UINT64_MAX / UINT64_C(1000) + 1)) return 1;
         uint8_t writable = 0;
         if (!writable_byte(&writable) || writable_byte((void *)(uintptr_t)1)) return 1;
         void *inaccessible = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -711,6 +781,47 @@ int main(int argc, char **argv) {
         char corpus_dir[1200], saved_path[1280];
         snprintf(corpus_dir, sizeof(corpus_dir), "%s/corpus", save_dir);
         if (!make_dir(corpus_dir)) return 1;
+        char nondir_path[1280];
+        snprintf(nondir_path, sizeof(nondir_path), "%s/not-a-directory", save_dir);
+        int nondir_fd = open(nondir_path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (nondir_fd < 0) return 1;
+        if (close(nondir_fd)) ok = false;
+        if (make_dir(nondir_path)) ok = false;
+        if (unlink(nondir_path)) ok = false;
+        char pending_path[1280], end_path[1280];
+        snprintf(pending_path, sizeof(pending_path), "%s/pending-surface-0.case", save_dir);
+        int first_pending = open_pending(pending_path, save_dir);
+        if (first_pending < 0) return 1;
+        ok = ok && write_all(first_pending, &original, sizeof(original));
+        if (close(first_pending)) ok = false;
+        int duplicate_pending = open_pending(pending_path, save_dir);
+        ok = ok && duplicate_pending < 0 && errno == EEXIST;
+        if (duplicate_pending >= 0) close(duplicate_pending);
+        ok = ok && read_case(pending_path, &loaded) &&
+            memcmp(&loaded, &original, sizeof(original)) == 0;
+        char symlink_path[1280], fifo_path[1280];
+        snprintf(symlink_path, sizeof(symlink_path), "%s/linked.case", save_dir);
+        snprintf(fifo_path, sizeof(fifo_path), "%s/pipe.case", save_dir);
+        if (symlink(pending_path, symlink_path)) ok = false;
+        else {
+            if (read_case(symlink_path, &loaded)) ok = false;
+            unlink(symlink_path);
+        }
+        if (mkfifo(fifo_path, 0600)) ok = false;
+        else {
+            if (read_case(fifo_path, &loaded)) ok = false;
+            unlink(fifo_path);
+        }
+        int append_fd = open(pending_path, O_WRONLY | O_APPEND);
+        if (append_fd < 0) ok = false;
+        else {
+            const uint8_t extra = 0;
+            if (!write_all(append_fd, &extra, sizeof(extra))) ok = false;
+            if (close(append_fd)) ok = false;
+        }
+        if (read_case(pending_path, &loaded)) ok = false;
+        ok = ok && write_run_end(&cfg, 0) && !write_run_end(&cfg, 0);
+        snprintf(end_path, sizeof(end_path), "%s/run-end", save_dir);
         original.feedback = UINT64_C(0x123456789abcdef0);
         ok = ok && save_case(&cfg, &original, false) == SAVE_NEW;
         original.result_flags = 9;
@@ -719,6 +830,8 @@ int main(int argc, char **argv) {
             corpus_dir, original.feedback);
         ok = ok && read_case(saved_path, &loaded) && loaded.result_flags == 3;
         unlink(saved_path);
+        unlink(pending_path);
+        unlink(end_path);
         rmdir(corpus_dir);
         rmdir(save_dir);
         if (!ok) return 1;
@@ -739,12 +852,19 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "fuzz")) { usage(); return 2; }
     if (iterations_set && !duration_set) cfg.duration = 0;
     if (!cfg.duration && !cfg.iterations) return 2;
-    char corpus_dir[1200], pending[1200], marker[1200];
+    char corpus_dir[1200], pending[1200], marker[1200], end_marker[1200];
     snprintf(corpus_dir, sizeof(corpus_dir), "%s/corpus", cfg.workdir);
     snprintf(pending, sizeof(pending), "%s/pending-surface-%u.case", cfg.workdir, cfg.worker_id);
     snprintf(marker, sizeof(marker), "%s/run-start", cfg.workdir);
+    snprintf(end_marker, sizeof(end_marker), "%s/run-end", cfg.workdir);
     if (!make_dir(corpus_dir)) { perror(corpus_dir); return 1; }
+    struct stat end_stat;
+    if (lstat(end_marker, &end_stat) == 0 || errno != ENOENT) {
+        fprintf(stderr, "run directory already completed; use a fresh workdir\n");
+        return 1;
+    }
     int mark_fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    bool owns_marker = mark_fd >= 0;
     if (mark_fd >= 0) {
         char metadata[160];
         int length = snprintf(metadata, sizeof(metadata),
@@ -753,27 +873,55 @@ int main(int argc, char **argv) {
         bool ok = length > 0 && (size_t)length < sizeof(metadata) &&
             write_all(mark_fd, metadata, (size_t)length) && fsync(mark_fd) == 0;
         if (close(mark_fd)) ok = false;
-        if (!ok) return 1;
-    } else if (errno != EEXIST) return 1;
-    int pending_fd = open(pending, O_CREAT | O_RDWR, 0600);
-    if (pending_fd < 0) return 1;
+        if (!ok || !sync_directory(cfg.workdir)) { unlink(marker); return 1; }
+    } else if (errno == EEXIST) {
+        struct stat marker_stat;
+        if (lstat(marker, &marker_stat) || !S_ISREG(marker_stat.st_mode))
+            return 1;
+    } else return 1;
+    int pending_fd = open_pending(pending, cfg.workdir);
+    if (pending_fd < 0) {
+        perror("pending case");
+        if (owns_marker) write_run_end(&cfg, 1);
+        return 1;
+    }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     load_corpus(&cfg);
+    if (corpus_count >= MAX_CASES) {
+        fprintf(stderr, "corpus limit (%u cases) reached; stopping\n", (unsigned)MAX_CASES);
+        int capped_status = close(pending_fd) ? 1 : 2;
+        if (owns_marker && !write_run_end(&cfg, capped_status)) capped_status = 1;
+        return capped_status;
+    }
     if (!upgrade_corpus(&cfg, pending_fd)) {
         close(pending_fd);
+        if (owns_marker) write_run_end(&cfg, 1);
         return 1;
     }
     uint64_t started = now_ms(), executions = 0, created = 0, locked = 0;
     uint64_t race_runs = 0, race_completed = 0, new_cases = 0;
     uint64_t race_modes[3] = {0};
-    bool save_error = false;
+    int status = 0;
     while (!stop_requested && (!cfg.duration || now_ms() - started < cfg.duration * 1000) &&
         (!cfg.iterations || executions < cfg.iterations)) {
+        if (corpus_count >= MAX_CASES) {
+            fprintf(stderr, "corpus limit (%u cases) reached; stopping\n", (unsigned)MAX_CASES);
+            status = 2;
+            break;
+        }
         surface_case_t tc;
         generate(&tc, &cfg);
-        if (pwrite(pending_fd, &tc, sizeof(tc), 0) != sizeof(tc)) break;
-        if (executions % cfg.checkpoint_every == 0 && fsync(pending_fd)) break;
+        if (pwrite(pending_fd, &tc, sizeof(tc), 0) != sizeof(tc)) {
+            fprintf(stderr, "failed to write pending case\n");
+            status = 1;
+            break;
+        }
+        if (executions % cfg.checkpoint_every == 0 && fsync(pending_fd)) {
+            perror("pending case sync");
+            status = 1;
+            break;
+        }
         result_t r = execute(&tc);
         record_result(&tc, &r);
         created += r.created;
@@ -782,26 +930,37 @@ int main(int argc, char **argv) {
         race_completed += r.race_completed;
         if (r.race_completed) race_modes[race_mode(&tc)]++;
         uint64_t key = feedback_key(&tc, &r);
-        if (!feedback_present(key) && corpus_count < MAX_CASES) {
+        if (!feedback_present(key)) {
             tc.feedback = key;
             surface_case_t *copy = malloc(sizeof(*copy));
-            if (copy) {
-                *copy = tc;
-                save_status_t saved = save_case(&cfg, copy, false);
-                if (saved == SAVE_NEW) {
-                    corpus[corpus_count++] = copy;
-                    feedback_add(key);
-                    new_cases++;
-                } else {
-                    free(copy);
-                    if (saved == SAVE_EXISTS) feedback_add(key);
-                    else { save_error = true; executions++; break; }
+            if (!copy) {
+                fprintf(stderr, "failed to allocate corpus case\n");
+                status = 1;
+                executions++;
+                break;
+            }
+            *copy = tc;
+            save_status_t saved = save_case(&cfg, copy, false);
+            if (saved == SAVE_NEW) {
+                corpus[corpus_count++] = copy;
+                feedback_add(key);
+                new_cases++;
+            } else {
+                free(copy);
+                if (saved == SAVE_EXISTS) feedback_add(key);
+                else {
+                    fprintf(stderr, "failed to save corpus case\n");
+                    status = 1;
+                    executions++;
+                    break;
                 }
             }
         }
         executions++;
     }
-    fsync(pending_fd); close(pending_fd);
+    if (stop_requested && !status) status = 130;
+    if (fsync(pending_fd)) status = 1;
+    if (close(pending_fd)) status = 1;
     uint64_t elapsed = now_ms() - started;
     fprintf(stderr, "executions=%" PRIu64 " rate=%.1f/s created=%" PRIu64
         " locked=%" PRIu64 " race_runs=%" PRIu64 " race_completed=%" PRIu64
@@ -809,7 +968,10 @@ int main(int argc, char **argv) {
         executions, elapsed ? (double)executions * 1000 / elapsed : 0,
         created, locked, race_runs, race_completed, race_modes[0], race_modes[1],
         race_modes[2], corpus_count, new_cases);
-    if (save_error) fprintf(stderr, "failed to save corpus case\n");
     for (uint32_t i = 0; i < corpus_count; i++) free(corpus[i]);
-    return save_error ? 1 : 0;
+    if (owns_marker && !write_run_end(&cfg, status)) {
+        fprintf(stderr, "failed to write run-end marker\n");
+        status = 1;
+    }
+    return status;
 }

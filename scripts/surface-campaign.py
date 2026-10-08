@@ -9,6 +9,14 @@ import sys
 import time
 
 
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=Path("build/odyssey-surface"))
@@ -33,6 +41,7 @@ def main() -> int:
                          f"started={int(time.time())}\n")
         start_file.flush()
         os.fsync(start_file.fileno())
+    sync_directory(args.workdir)
     procs = []
     logs = []
     seed_base = int.from_bytes(os.urandom(8), "little")
@@ -71,17 +80,26 @@ def main() -> int:
     finally:
         for log in logs:
             log.close()
+    stuck_pids = []
     for proc in procs:
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                stuck_pids.append(proc.pid)
+    if stuck_pids:
+        print(f"Workers still running after SIGKILL: {stuck_pids}; "
+              "run-end intentionally absent", file=sys.stderr)
+        return 1
     with (args.workdir / "run-end").open("x", encoding="utf-8") as end_file:
         end_file.write(f"ended={int(time.time())}\n"
                        f"worker_statuses={','.join(str(proc.returncode) for proc in procs)}\n")
         end_file.flush()
         os.fsync(end_file.fileno())
+    sync_directory(args.workdir)
     if timed_out:
         print("Worker timeout; inspect pending cases and stop this campaign", file=sys.stderr)
         return 1

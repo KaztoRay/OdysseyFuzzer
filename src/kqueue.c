@@ -233,8 +233,16 @@ static bool valid_case(const kqueue_case_t *tc) {
 }
 
 static bool read_case(const char *path, kqueue_case_t *tc) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size != (off_t)sizeof(*tc)) {
+        close(fd);
+        return false;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return false; }
     bool ok = fread(tc, 1, sizeof(*tc), f) == sizeof(*tc) && fgetc(f) == EOF;
     if (fclose(f)) ok = false;
     return ok && valid_case(tc);
@@ -323,8 +331,14 @@ static save_status_t save_case(const config_t *cfg, const kqueue_case_t *tc) {
     int link_error = errno;
     unlink(temporary);
     if (link_error != EEXIST) return SAVE_ERROR;
+    struct stat st;
     kqueue_case_t existing;
-    return read_case(path, &existing) && input_hash(&existing) == input_hash(tc) ?
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+        read_case(path, &existing) &&
+        existing.feedback == feedback_hash(&existing.result) &&
+        existing.step_count == tc->step_count &&
+        memcmp(existing.steps, tc->steps,
+               tc->step_count * sizeof(step_t)) == 0 ?
         SAVE_EXISTS : SAVE_ERROR;
 }
 
@@ -348,9 +362,16 @@ static void load_corpus(const config_t *cfg) {
         if (len < 6 || strcmp(ent->d_name + len - 5, ".case")) continue;
         char path[PATH_MAX];
         if (!path_join(path, sizeof(path), directory, ent->d_name)) continue;
+        struct stat st;
+        if (lstat(path, &st) || !S_ISREG(st.st_mode)) continue;
         kqueue_case_t tc;
-        if (!read_case(path, &tc) || !tc.feedback) continue;
+        if (!read_case(path, &tc) || !tc.feedback ||
+            tc.feedback != feedback_hash(&tc.result)) continue;
         uint64_t ih = input_hash(&tc);
+        char expected[64];
+        int n = snprintf(expected, sizeof(expected), "%016" PRIx64 ".case", ih);
+        if (n < 0 || (size_t)n >= sizeof(expected) ||
+            strcmp(ent->d_name, expected)) continue;
         if (seen_has(input_seen, ih) || seen_has(feedback_seen, tc.feedback)) continue;
         if (append_case(&tc)) {
             seen_add(input_seen, ih);
@@ -650,7 +671,8 @@ static void execute_step(resources_t *r, result_t *result, const step_t *step) {
         } else record_error(result, r->file_present ? errno : ENOENT);
         break;
     case ACT_CLOSE: {
-        int *fd = slot == SLOT_VNODE ? &r->file : &r->sock[step->target & 1];
+        int *fd = slot == SLOT_VNODE ? &r->file :
+            &r->sock[slot <= SLOT_WRITE_1 ? slot / 2 : (step->target & 1)];
         if (*fd >= 0 && close(*fd) == 0) {
             *fd = -1; result->io_ok |= IO_CLOSE;
         } else record_error(result, *fd < 0 ? EBADF : errno);
@@ -671,6 +693,16 @@ static bool execute_case(const config_t *cfg, kqueue_case_t *tc) {
     tc->result = result;
     tc->feedback = feedback_hash(&result);
     return true;
+}
+
+/* A pending case has no saved feedback yet; a corpus case must reproduce it. */
+static int replay_case(const config_t *cfg, kqueue_case_t *tc) {
+    uint64_t saved_feedback = tc->feedback;
+    result_t saved_result = tc->result;
+    if (!execute_case(cfg, tc)) return -1;
+    if (!saved_feedback) return 0;
+    return saved_feedback == tc->feedback &&
+        memcmp(&saved_result, &tc->result, sizeof(saved_result)) == 0 ? 1 : 2;
 }
 
 static void add_step(kqueue_case_t *tc, uint8_t action, uint8_t target,
@@ -844,6 +876,28 @@ static int selftest(void) {
     if (pending_fd >= 0 && close(pending_fd)) ok = false;
     if (ok) ok = read_case(pending, &loaded) &&
         memcmp(&tc, &loaded, sizeof(tc)) == 0;
+    if (ok) {
+        char link_path[PATH_MAX];
+        ok = path_join(link_path, sizeof(link_path), path, "symlink.case");
+        if (ok) {
+            ok = symlink(pending, link_path) == 0;
+            if (ok) {
+                ok = !read_case(link_path, &loaded);
+                unlink(link_path);
+            }
+        }
+    }
+    if (ok) {
+        char fifo_path[PATH_MAX];
+        ok = path_join(fifo_path, sizeof(fifo_path), path, "fifo.case");
+        if (ok) {
+            ok = mkfifo(fifo_path, 0600) == 0;
+            if (ok) {
+                ok = !read_case(fifo_path, &loaded);
+                unlink(fifo_path);
+            }
+        }
+    }
     if (ok) ok = execute_case(&cfg, &tc) &&
         (tc.result.register_ok & (1U << SLOT_USER_0)) &&
         (tc.result.trigger_ok & (1U << SLOT_USER_0)) &&
@@ -856,6 +910,16 @@ static int selftest(void) {
             seen_has(input_seen, input_hash(&tc)) && !has_new_feature(&tc.result);
     }
     if (ok) {
+        kqueue_case_t replayed = tc;
+        ok = replay_case(&cfg, &replayed) == 1;
+        replayed = tc;
+        replayed.feedback = tc.feedback == 1 ? 2 : 1;
+        if (ok) ok = replay_case(&cfg, &replayed) == 2;
+        replayed = tc;
+        replayed.result.error_bits ^= ERR_BADF;
+        if (ok) ok = replay_case(&cfg, &replayed) == 2;
+    }
+    if (ok) {
         kqueue_case_t socket_case = {.magic=CASE_MAGIC, .version=CASE_VERSION};
         add_step(&socket_case, ACT_REGISTER, SLOT_READ_0, 0, 0, 0);
         add_step(&socket_case, ACT_SOCKET_SEND, 1, 0, 1, 0x41);
@@ -863,6 +927,14 @@ static int selftest(void) {
         ok = execute_case(&cfg, &socket_case) &&
             (socket_case.result.register_ok & (1U << SLOT_READ_0)) &&
             (socket_case.result.event_slots & (1U << SLOT_READ_0));
+    }
+    if (ok) {
+        kqueue_case_t close_case = {.magic=CASE_MAGIC, .version=CASE_VERSION};
+        add_step(&close_case, ACT_CLOSE, SLOT_WRITE_0, 0, 0, 0);
+        add_step(&close_case, ACT_SOCKET_SEND, 0, 0, 1, 0x41);
+        ok = execute_case(&cfg, &close_case) &&
+            (close_case.result.io_ok & IO_CLOSE) &&
+            (close_case.result.error_bits & ERR_BADF);
     }
     if (ok) {
         kqueue_case_t vnode_case = {.magic=CASE_MAGIC, .version=CASE_VERSION};
@@ -949,9 +1021,15 @@ int main(int argc, char **argv) {
         if (!read_case(case_path, &tc)) {
             fprintf(stderr, "invalid case: %s\n", case_path); return 1;
         }
-        if (!execute_case(&cfg, &tc)) { perror("kqueue setup"); return 1; }
+        uint64_t saved_feedback = tc.feedback;
+        int replay_status = replay_case(&cfg, &tc);
+        if (replay_status < 0) { perror("kqueue setup"); return 1; }
+        printf("saved_feedback=%016" PRIx64 " replay_feedback=%016" PRIx64
+               " match=%s ", saved_feedback, tc.feedback,
+               replay_status == 0 ? "unavailable" :
+               (replay_status == 1 ? "yes" : "no"));
         print_result(&tc);
-        return 0;
+        return replay_status == 2 ? 3 : 0;
     }
     if (!write_run_marker(&cfg, "run-start", 0)) {
         fprintf(stderr, "cannot create run-start; use a fresh workdir "
