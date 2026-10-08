@@ -2,16 +2,17 @@
 
 These 256-byte version 2 UNIX-socket cases use rights mode. `input.case` is
 the exact input preserved by the case gate during a `--socket-rights` run on a
-dedicated Mac mini. The two smaller cases were derived by retaining selected
-steps from that input; neither is proven minimal.
+dedicated Mac mini. The smaller cases were derived by retaining selected
+steps from that input; none is proven minimal.
 
 | Case | Retained original steps, zero-based | SHA-256 | Isolated replay result on macOS 27.0.1 (`26A434`) |
 | --- | --- | --- | --- |
 | [`input.case`](input.case) | 0–10 | `900270ff9cddd3f156eac0d961963bf1a01c2295cba174ce97adf03035018cdc` | Same mutex panic twice, at 20:25:14.653 and 20:29:31.822 KST |
 | [`prefix-8-steps.case`](prefix-8-steps.case) | 0–7 | `7c035cbab3483097445eade7706608cda5f2a13261b75bb668e1d168286e8b06` | Same mutex panic at 20:50:07.835 KST |
 | [`minimized-5-steps.case`](minimized-5-steps.case) | 0, 2, 5, 6, 7 | `c1b38a4546063478772329b2d2316b41ff5ade6762ff7f86ce55c0a8db079f25` | Same mutex panic at 20:54:14.306 KST |
+| [`minimized-4-steps.case`](minimized-4-steps.case) | 0, 2, 6, 7 | `b44cf751864f30b8731ca013d9b653ffb6ad065b0dcbe40d0a3392613d595ce1` | Same mutex panic twice, at 20:59:38.340 and 21:04:14.372999 KST |
 
-All four isolated replays were run in fresh work directories on the dedicated
+All six positive isolated replays were run in fresh work directories on the dedicated
 Mac, not on the local PC. Each produced `Mutex ... unexpectedly owned ...
 @lock_mtx.c:165`. The original input's first replay involved
 `odyssey-unixsock` PID 1417, process uptime 0.653 seconds, and report SHA-256
@@ -32,22 +33,42 @@ compared slide-normalized LR frames match. A single positive replay of each
 smaller case does not establish its reproduction rate or prove that all five
 retained steps are required.
 
+A two-step variant retaining original steps 0 and 2 (SHA-256
+`bcad16c89a10fb162a0206a63fc4dea1263a87e0201f9a0fd6d8f01c095b6996`)
+returned normally in one isolated remote replay with feedback
+`723e2606cee132f4`. That observation does not establish that it cannot
+trigger the panic in another run. The four-step replay involved PID 1421,
+process uptime 2.34105 seconds, and panic at 20:59:38.340 KST. Its report was
+generated at 21:00:54 KST and has SHA-256
+`0725967a5a0ac27e6f6cbbd674465ca28f136244a612971a7bb4d26f0f3340ea`.
+All 22 compared slide-normalized LR frames match the previous replay report.
+After a clean boot, with no preceding candidate on that boot, the same
+four-step case produced the same panic again at 21:04:14.372999 KST. The
+second replay involved PID 1443, process uptime 1.373084 seconds, and a report
+generated at 21:04:46 KST with SHA-256
+`9bd5a187b89c2d6b648b792175887a97d1130f35f396707391b7318914bbacb5`.
+The kernel UUID and assertion match; all 22 compared slide-normalized kernel
+LR frames match the first four-step report. The original report is retained
+outside Git under `evidence/unixsock-panic-2026-10-08-drop-peer-repeat` on the
+dedicated Mac. Two positive direct replays are still too few to establish a
+reproduction rate or minimum case size.
+
 The original panic reports are retained outside Git because they may contain
 device information. Sync a case to the dedicated Mac before replaying it,
 then use a fresh work directory on hardware that may safely reboot:
 
 ```sh
 ./build/odyssey-unixsock replay \
-  --case reproducers/unixsock-mutex-panic-20261008/minimized-5-steps.case \
+  --case reproducers/unixsock-mutex-panic-20261008/minimized-4-steps.case \
   --workdir runs/unixsock-mutex-replay-new
 ```
 
 The gated fuzzing panic and all isolated replay panics belong to one
-internally deduplicated cluster of eight reports, not eight vulnerabilities.
+internally deduplicated cluster of ten confirmed reports, not ten vulnerabilities.
 The gated run's last completion marker was for case 96; case 97 was
 acknowledged, and a different next input survived in the remote pending file.
 The gated run alone does not identify its exact trigger. Isolated replays show
-that the original and both smaller inputs can each produce this panic. The
+that the original and three smaller inputs can each produce this panic. The
 essential step or steps, root cause, security impact, public duplicate status,
 and novelty remain unconfirmed. This is not labelled as a CVE or a confirmed
 zero-day.
