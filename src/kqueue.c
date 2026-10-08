@@ -395,33 +395,74 @@ static void release_resources(resources_t *r) {
     if (r->file_present) unlink(r->file_path);
 }
 
-static bool prepare_resources(const config_t *cfg, resources_t *r) {
-    memset(r, 0, sizeof(*r));
-    r->kq = r->sock[0] = r->sock[1] = r->file = -1;
-    r->kq = kqueue();
-    if (r->kq < 0) return false;
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, r->sock)) {
-        release_resources(r); return false;
-    }
-    r->original_sock[0] = r->sock[0];
-    r->original_sock[1] = r->sock[1];
-    int one = 1;
-    for (unsigned i = 0; i < 2; i++) {
-        if (set_nonblocking(r->sock[i]) ||
-            setsockopt(r->sock[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) {
-            release_resources(r); return false;
+static void resource_needs(const kqueue_case_t *tc, bool *socket_needed,
+                           bool *file_needed) {
+    *socket_needed = false;
+    *file_needed = false;
+    for (uint32_t i = 0; i < tc->step_count; i++) {
+        const step_t *step = &tc->steps[i];
+        unsigned slot = step->target % SLOT_COUNT;
+        switch (step->action) {
+        case ACT_REGISTER:
+        case ACT_MODIFY:
+            if (slot <= SLOT_WRITE_1) *socket_needed = true;
+            else if (slot == SLOT_VNODE) *file_needed = true;
+            break;
+        case ACT_SOCKET_SEND:
+        case ACT_SOCKET_RECV:
+            *socket_needed = true;
+            break;
+        case ACT_FILE_WRITE:
+        case ACT_FILE_TRUNCATE:
+        case ACT_FILE_CHMOD:
+        case ACT_FILE_UNLINK:
+            *file_needed = true;
+            break;
+        case ACT_CLOSE:
+            if (slot == SLOT_VNODE) *file_needed = true;
+            else *socket_needed = true;
+            break;
+        default:
+            break;
         }
     }
-    char directory[PATH_MAX];
-    if (!path_join(directory, sizeof(directory), cfg->workdir, "tmp") ||
-        !path_join(r->file_path, sizeof(r->file_path), directory,
-                   "odyssey-kqueue-XXXXXX")) {
-        release_resources(r); return false;
+}
+
+static bool prepare_resources(const config_t *cfg, const kqueue_case_t *tc,
+                              resources_t *r) {
+    bool socket_needed, file_needed;
+    resource_needs(tc, &socket_needed, &file_needed);
+    memset(r, 0, sizeof(*r));
+    r->kq = r->sock[0] = r->sock[1] = r->file = -1;
+    r->original_sock[0] = r->original_sock[1] = r->original_file = -1;
+    r->kq = kqueue();
+    if (r->kq < 0) return false;
+    if (socket_needed) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, r->sock)) {
+            release_resources(r); return false;
+        }
+        r->original_sock[0] = r->sock[0];
+        r->original_sock[1] = r->sock[1];
+        int one = 1;
+        for (unsigned i = 0; i < 2; i++) {
+            if (set_nonblocking(r->sock[i]) ||
+                setsockopt(r->sock[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) {
+                release_resources(r); return false;
+            }
+        }
     }
-    r->file = mkstemp(r->file_path);
-    if (r->file < 0) { release_resources(r); return false; }
-    r->file_present = true;
-    r->original_file = r->file;
+    if (file_needed) {
+        char directory[PATH_MAX];
+        if (!path_join(directory, sizeof(directory), cfg->workdir, "tmp") ||
+            !path_join(r->file_path, sizeof(r->file_path), directory,
+                       "odyssey-kqueue-XXXXXX")) {
+            release_resources(r); return false;
+        }
+        r->file = mkstemp(r->file_path);
+        if (r->file < 0) { release_resources(r); return false; }
+        r->file_present = true;
+        r->original_file = r->file;
+    }
     return true;
 }
 
@@ -622,7 +663,7 @@ static void execute_step(resources_t *r, result_t *result, const step_t *step) {
 
 static bool execute_case(const config_t *cfg, kqueue_case_t *tc) {
     resources_t resources;
-    if (!prepare_resources(cfg, &resources)) return false;
+    if (!prepare_resources(cfg, tc, &resources)) return false;
     result_t result = {0};
     for (uint32_t i = 0; i < tc->step_count; i++)
         execute_step(&resources, &result, &tc->steps[i]);
