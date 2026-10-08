@@ -34,7 +34,8 @@ typedef struct {
 
 typedef struct {
     bool created, locked, lookup, port, value_roundtrip;
-    uint32_t alloc_size, lock_result, plane_count;
+    bool batch_roundtrip, use_count_roundtrip, purge_roundtrip;
+    uint32_t alloc_size, lock_result, plane_count, purge_state;
 } result_t;
 
 typedef struct {
@@ -203,9 +204,12 @@ static void generate(surface_case_t *tc) {
         tc->pixel_format = pixels[rnd(sizeof(pixels) / sizeof(pixels[0]))];
         tc->operation_mask = 3 + rnd(4);
         if (rnd(3) == 0) tc->operation_mask |= 8;
+        if (rnd(3) == 0) tc->operation_mask |= 16;
+        if (rnd(3) == 0) tc->operation_mask |= 32;
+        if (rnd(3) == 0) tc->operation_mask |= 64;
         tc->data_len = rnd(33);
     }
-    switch (rnd(12)) {
+    switch (rnd(15)) {
     case 0: tc->width = dims[rnd(sizeof(dims) / sizeof(dims[0]))]; break;
     case 1: tc->height = dims[rnd(sizeof(dims) / sizeof(dims[0]))]; break;
     case 2: tc->bytes_per_element = elems[rnd(sizeof(elems) / sizeof(elems[0]))]; break;
@@ -218,6 +222,9 @@ static void generate(surface_case_t *tc) {
     case 9: tc->offset = rnd(2) ? 0 : (1U << rnd(16)); break;
     case 10: tc->data_len = rnd(sizeof(tc->data) + 1); break;
     case 11: tc->operation_mask ^= 1U << rnd(4); break;
+    case 12: tc->operation_mask ^= 16; break;
+    case 13: tc->operation_mask ^= 32; break;
+    case 14: tc->operation_mask ^= 64; break;
     }
     if (tc->data_len) tc->data[rnd(tc->data_len)] = (uint8_t)rand64();
     normalize(tc);
@@ -302,6 +309,46 @@ static result_t execute(const surface_case_t *tc) {
             mach_port_deallocate(mach_task_self(), port);
         }
     }
+    if (tc->operation_mask & 16) {
+        CFMutableDictionaryRef values = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDataRef value = CFDataCreate(kCFAllocatorDefault, tc->data, tc->data_len);
+        if (values && value) {
+            CFDictionarySetValue(values, CFSTR("OdysseyBatch"), value);
+            IOSurfaceSetValues(surface, values);
+            CFDictionaryRef copied = IOSurfaceCopyAllValues(surface);
+            if (copied) {
+                CFTypeRef found = CFDictionaryGetValue(copied, CFSTR("OdysseyBatch"));
+                out.batch_roundtrip = found && CFEqual(found, value);
+                CFRelease(copied);
+            }
+            IOSurfaceRemoveAllValues(surface);
+        }
+        if (value) CFRelease(value);
+        if (values) CFRelease(values);
+    }
+    if (tc->operation_mask & 32) {
+        int32_t before = IOSurfaceGetUseCount(surface);
+        IOSurfaceIncrementUseCount(surface);
+        int32_t during = IOSurfaceGetUseCount(surface);
+        Boolean in_use = IOSurfaceIsInUse(surface);
+        IOSurfaceDecrementUseCount(surface);
+        int32_t after = IOSurfaceGetUseCount(surface);
+        out.use_count_roundtrip = before >= 0 && before < INT32_MAX &&
+            during == before + 1 && after == before && in_use;
+    }
+    if (tc->operation_mask & 64) {
+        uint32_t previous = 0, current = 0;
+        uint32_t state = tc->data_len ? tc->data[0] % 4 : kIOSurfacePurgeableVolatile;
+        kern_return_t first = IOSurfaceSetPurgeable(surface, state, &previous);
+        kern_return_t queried = IOSurfaceSetPurgeable(surface,
+            kIOSurfacePurgeableKeepCurrent, &current);
+        kern_return_t restored = IOSurfaceSetPurgeable(surface,
+            kIOSurfacePurgeableNonVolatile, NULL);
+        out.purge_state = current;
+        out.purge_roundtrip = first == KERN_SUCCESS && queried == KERN_SUCCESS &&
+            restored == KERN_SUCCESS;
+    }
     CFRelease(surface);
     return out;
 }
@@ -310,6 +357,10 @@ static void record_result(surface_case_t *tc, const result_t *r) {
     tc->result_flags = RESULT_OBSERVED | (uint32_t)r->created |
         ((uint32_t)r->locked << 1) | ((uint32_t)r->lookup << 2) |
         ((uint32_t)r->port << 3) | ((uint32_t)r->value_roundtrip << 4);
+    tc->result_flags |= ((uint32_t)r->batch_roundtrip << 5) |
+        ((uint32_t)r->use_count_roundtrip << 6) |
+        ((uint32_t)r->purge_roundtrip << 7) |
+        ((r->purge_state & 3U) << 8);
     tc->result_alloc_size = r->alloc_size;
     tc->result_lock = r->lock_result;
     tc->result_planes = r->plane_count;
@@ -331,11 +382,16 @@ static bool upgrade_corpus(const config_t *cfg, int pending_fd) {
 static uint64_t feedback_key(const result_t *r) {
     uint64_t bits = (uint64_t)r->created | ((uint64_t)r->locked << 1) |
         ((uint64_t)r->lookup << 2) | ((uint64_t)r->port << 3) |
-        ((uint64_t)r->value_roundtrip << 4);
+        ((uint64_t)r->value_roundtrip << 4) |
+        ((uint64_t)r->batch_roundtrip << 5) |
+        ((uint64_t)r->use_count_roundtrip << 6) |
+        ((uint64_t)r->purge_roundtrip << 7);
     uint32_t bucket = 0, size = r->alloc_size;
     while (size >>= 1) bucket++;
     return mix(bits ^ ((uint64_t)bucket << 8) ^
-        ((uint64_t)(r->plane_count & 7) << 16) ^ ((uint64_t)r->lock_result << 32));
+        ((uint64_t)(r->plane_count & 7) << 16) ^
+        ((uint64_t)(r->purge_state & 3) << 24) ^
+        ((uint64_t)r->lock_result << 32));
 }
 
 static bool known_feedback(uint64_t key) {
@@ -430,9 +486,10 @@ int main(int argc, char **argv) {
         surface_case_t tc;
         if (!case_path || !read_case(case_path, &tc)) return 2;
         result_t r = execute(&tc);
-        printf("saved_flags=0x%x created=%u locked=%u lookup=%u port=%u value=%u planes=%u alloc=%u lock_return=0x%x\n",
+        printf("saved_flags=0x%x created=%u locked=%u lookup=%u port=%u value=%u batch=%u use_count=%u purge=%u purge_state=%u planes=%u alloc=%u lock_return=0x%x\n",
             tc.result_flags,
             r.created, r.locked, r.lookup, r.port, r.value_roundtrip,
+            r.batch_roundtrip, r.use_count_roundtrip, r.purge_roundtrip, r.purge_state,
             r.plane_count, r.alloc_size, r.lock_result);
         return 0;
     }

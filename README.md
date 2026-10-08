@@ -1,6 +1,6 @@
 # OdysseyFuzzer
 
-macOS XNU로 이어지는 IOKit 사용자 클라이언트와 IOSurface API를 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 유효한 표면을 만들고 잠금, 조회, 속성 직렬화, Mach 포트 공유 경로를 시험합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
+macOS XNU로 이어지는 IOKit 사용자 클라이언트와 IOSurface API를 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 유효한 표면을 만들고 잠금, 평면 접근, 조회, 단건·일괄 속성 직렬화, Mach 포트 공유, 사용 횟수, purge 상태 전이를 시험합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
 
 Apple Security Bounty의 분류 및 제출 증빙과의 관계는 [BOUNTY.md](BOUNTY.md)에 정리했습니다.
 전용 Mac에서 측정한 실행 결과는 [RESULTS.md](RESULTS.md)에 기록합니다.
