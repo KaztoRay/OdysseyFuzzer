@@ -31,6 +31,30 @@
       "source_macos_version": "27.0.1",
       "source_macos_build": "26A434",
       "description": "Deduplicated IOSurface concurrent feedback cases after a writable-VM guard was added to the source at edd83da; exact source and binary hashes identify the tested build."
+    },
+    {
+      "path": "kqueue-state-2026-10-08.tar.gz",
+      "fuzzer": "kqueue",
+      "sha256": "5711ac6ef2ea8009004039fb304bcfc19aad0c5716ba8f8fe5405c70306ab9c3",
+      "case_count": 4267,
+      "case_format_version": 1,
+      "source_kqueue_sha256": "a0e68bb78bf4d4e727f3c62ecee7cee9a44d2cc5884769d0fecde22bcb8921d3",
+      "source_binary_sha256": "783d26a4b94cd16cd9d377faae61852b914e6e02ffb8600c8892d0f845db2b38",
+      "source_macos_version": "27.0.1",
+      "source_macos_build": "26A434",
+      "description": "Deterministic kqueue state-machine feedback cases from the dedicated test Mac; source and binary hashes identify the tested build."
+    },
+    {
+      "path": "kqueue-fast-2026-10-08.tar.gz",
+      "fuzzer": "kqueue",
+      "sha256": "a52e420e36df63d1bb33edf69336b9429c507ac9966296bb398c11b50ab5e6d0",
+      "case_count": 5929,
+      "case_format_version": 1,
+      "source_kqueue_sha256": "ce2bab24d7dfed5d4ce0a12604efb8c53d4bd009cc3f987a277c175743998526",
+      "source_binary_sha256": "c24ae0d21a5d2f91bdeaa0cc7a30bb97e20228b738e9e43842a328103f3ce10f",
+      "source_macos_version": "27.0.1",
+      "source_macos_build": "26A434",
+      "description": "Expanded kqueue state-machine corpus after durable pending-write throughput optimization on the dedicated test Mac."
     }
   ]
 }

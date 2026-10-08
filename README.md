@@ -2,7 +2,7 @@
 
 **English** · [한국어](README.ko.md) · [日本語](README.ja.md)
 
-OdysseyFuzzer exercises IOKit user clients and public IOSurface APIs that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. It uses return values and observable behavior as black box feedback rather than kernel code coverage.
+OdysseyFuzzer exercises IOKit user clients, public IOSurface APIs, and kqueue events that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. The kqueue fuzzer mutates bounded event registration and trigger sequences. They use return values and observable behavior as black box feedback rather than kernel code coverage.
 
 [BOUNTY.md](BOUNTY.md) explains how results relate to Apple Security Bounty categories and evidence requirements. [RESULTS.md](RESULTS.md) records measurements from the dedicated test Mac. [known/README.md](known/README.md) documents disclosed issue regressions and duplicate handling.
 
@@ -74,6 +74,21 @@ python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
   --archive seeds/iosurface-race-safe-2026-10-08.tar.gz
 ```
 
+The separate kqueue fuzzer explores event registration, changes, triggers, and delivery using its own socket pair, temporary file, and user events. It limits each sequence to 24 steps and polls without waiting. It saves only new observable behavior features. Each run needs a fresh work directory; import a snapshot or copy the previous `corpus/` into it to continue learning. A saved `pending-kqueue-<PID>.case` can be replayed with `./build/odyssey-kqueue replay --case PATH --workdir DIR`. Treat an event or error return as an observation, not a vulnerability.
+
+```sh
+./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-first
+```
+
+The latest checked kqueue snapshot contains 5,929 distinct feedback cases from the dedicated test Mac; the earlier 4,267-case snapshot remains available. The importer validates the archive digest, case format, filenames, and duplicate feedback before writing; repeated imports skip identical cases. Use a new work directory for the next run.
+
+```sh
+python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-fast-2026-10-08.tar.gz \
+  --expected-sha256 a52e420e36df63d1bb33edf69336b9429c507ac9966296bb398c11b50ab5e6d0 \
+  --workdir runs/kqueue-next
+./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-next
+```
+
 Use the campaign runner to rotate across clients. It maintains a shared corpus for each target under that target's `corpus/` directory and puts each cycle's marker, pending input, and log in a new `runs/cycle-*` directory. The IOKit binary also accepts `--corpus-dir` when run directly. `--cycles 0` runs until stopped. The default target file contains Apple IOKit entry points observed on the dedicated test Mac.
 
 ```sh
@@ -143,4 +158,4 @@ It uses `~/OdysseyFuzzer` on the test Mac. Do not paste passwords or private key
 
 ## Current scope
 
-The fuzzer covers synchronous IOKit user-client calls and public IOSurface APIs. It does not cover arbitrary Mach messages, BSD system calls, every driver's valid state transitions, or kernel code coverage instrumentation. It cannot guarantee discoveries or coverage. More feedback does not by itself mean a security vulnerability. Preserve and analyze the reproducer and report for any panic.
+The fuzzer covers synchronous IOKit user-client calls, public IOSurface APIs, and selected kqueue event filters. It does not cover arbitrary Mach messages, other BSD system calls, every driver's valid state transitions, or kernel code coverage instrumentation. It cannot guarantee discoveries or coverage. More feedback does not by itself mean a security vulnerability. Preserve and analyze the reproducer and report for any panic.

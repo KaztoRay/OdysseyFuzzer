@@ -2,7 +2,7 @@
 
 [English](README.md) · [한국어](README.ko.md) · **日本語**
 
-OdysseyFuzzer は、macOS の XNU カーネルにつながる IOKit ユーザークライアントと公開 IOSurface API をファジングします。汎用ファザーはサービスとオープンタイプを選び、`IOConnectCallMethod` の入力を変異させます。IOSurface ファザーはサーフェスの作成に加え、ロック、プレーンへのアクセス、検索、単一・一括プロパティのシリアライズ、Mach ポートによる共有、使用回数、破棄可能状態の遷移を試します。カーネル内部のコードカバレッジではなく、戻り値と観測できる動作をブラックボックスのフィードバックとして使います。
+OdysseyFuzzer は、macOS の XNU カーネルにつながる IOKit ユーザークライアント、公開 IOSurface API、kqueue イベントをファジングします。汎用ファザーはサービスとオープンタイプを選び、`IOConnectCallMethod` の入力を変異させます。IOSurface ファザーはサーフェスの作成に加え、ロック、プレーンへのアクセス、検索、単一・一括プロパティのシリアライズ、Mach ポートによる共有、使用回数、破棄可能状態の遷移を試します。kqueue ファザーは範囲を制限したイベント登録と発生の順序を変異させます。カーネル内部のコードカバレッジではなく、戻り値と観測できる動作をブラックボックスのフィードバックとして使います。
 
 [BOUNTY.md](BOUNTY.md) に Apple Security Bounty の分類と提出に必要な証拠との関係を、[RESULTS.md](RESULTS.md) に専用テスト Mac での測定結果を記載しています。公開済みの問題の回帰テストと重複処理は [known/README.ja.md](known/README.ja.md) を参照してください。
 
@@ -74,6 +74,21 @@ python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
   --archive seeds/iosurface-race-safe-2026-10-08.tar.gz
 ```
 
+別の kqueue ファザーは、専用のソケットペア、一時ファイル、ユーザーイベントを使い、イベントの登録、変更、発生、配送の順序を探索します。各順序は最大 24 ステップで、待機せずに結果を取得します。観測可能な新しい動作の特徴だけを保存します。実行ごとに新しい作業ディレクトリが必要です。スナップショットを取り込むか、以前の `corpus/` をコピーすれば保存した入力を再利用できます。`pending-kqueue-<PID>.case` は `./build/odyssey-kqueue replay --case PATH --workdir DIR` で再実行できます。イベントやエラーの戻り値だけでは脆弱性とは判断しません。
+
+```sh
+./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-first
+```
+
+最新の kqueue スナップショットには、専用 Mac で得た異なるフィードバックのケースが 5,929 件あります。以前の 4,267 件のスナップショットも残しています。取り込みツールは書き込み前にアーカイブのハッシュ、ケース形式、ファイル名、重複フィードバックを検査し、同じケースの再取り込みは読み飛ばします。次の実行には新しい作業ディレクトリを使ってください。
+
+```sh
+python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-fast-2026-10-08.tar.gz \
+  --expected-sha256 a52e420e36df63d1bb33edf69336b9429c507ac9966296bb398c11b50ab5e6d0 \
+  --workdir runs/kqueue-next
+./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-next
+```
+
 複数のクライアントを巡回するにはキャンペーン実行器を使います。対象ごとの `corpus/` を共有し、各サイクルの開始記録、直前の入力、ログを新しい `runs/cycle-*` ディレクトリに保存します。IOKit バイナリを直接使う場合も `--corpus-dir` で共有コーパスを指定できます。`--cycles 0` は停止するまで繰り返します。既定の対象ファイルには、専用テスト Mac で確認した Apple IOKit の入口だけを含めています。
 
 ```sh
@@ -143,4 +158,4 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
 
 ## 現在の対象範囲
 
-対象は IOKit ユーザークライアントの同期メソッド呼び出しと公開 IOSurface API です。任意の Mach メッセージ、BSD システムコール、全ドライバーの有効な状態遷移、カーネル内部のカバレッジ計測は含みません。発見数やカバレッジは保証されず、フィードバックの増加だけでは脆弱性を示しません。パニックが発生した場合は再現入力とレポートを保存し、原因を別途分析してください。
+対象は IOKit ユーザークライアントの同期メソッド呼び出し、公開 IOSurface API、一部の kqueue イベントフィルターです。任意の Mach メッセージ、その他の BSD システムコール、全ドライバーの有効な状態遷移、カーネル内部のカバレッジ計測は含みません。発見数やカバレッジは保証されず、フィードバックの増加だけでは脆弱性を示しません。パニックが発生した場合は再現入力とレポートを保存し、原因を別途分析してください。

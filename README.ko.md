@@ -2,7 +2,7 @@
 
 [English](README.md) · **한국어** · [日本語](README.ja.md)
 
-macOS XNU로 이어지는 IOKit 사용자 클라이언트와 IOSurface API를 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 유효한 표면을 만들고 잠금, 평면 접근, 조회, 단건·일괄 속성 직렬화, Mach 포트 공유, 사용 횟수, purge 상태 전이를 시험합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
+macOS XNU로 이어지는 IOKit 사용자 클라이언트, IOSurface API, kqueue 이벤트를 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 표면을 만들고 잠금, 평면 접근, 조회, 단건·일괄 속성 직렬화, Mach 포트 공유, 사용 횟수, purge 상태 전이를 시험합니다. kqueue 퍼저는 제한된 이벤트 등록·발생 순서를 변이합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
 
 Apple Security Bounty의 분류 및 제출 증빙과의 관계는 [BOUNTY.md](BOUNTY.md)에 정리했습니다.
 전용 Mac에서 측정한 실행 결과는 [RESULTS.md](RESULTS.md)에 기록합니다.
@@ -76,6 +76,21 @@ python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
   --archive seeds/iosurface-race-safe-2026-10-08.tar.gz
 ```
 
+별도의 kqueue 퍼저는 자체 소켓 쌍, 임시 파일, 사용자 이벤트를 사용해 이벤트 등록·변경·발생·전달 순서를 탐색합니다. 순서는 최대 24단계이며 기다리지 않고 결과를 조회합니다. 관찰 가능한 새 동작 특징만 저장합니다. 실행마다 새 작업 디렉터리가 필요하며, 스냅샷을 가져오거나 이전 `corpus/`를 복사하면 축적된 입력을 활용할 수 있습니다. 저장된 `pending-kqueue-<PID>.case`는 `./build/odyssey-kqueue replay --case PATH --workdir DIR`로 다시 실행할 수 있습니다. 이벤트나 오류 반환만으로 취약점이라고 판단하지 않습니다.
+
+```sh
+./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-first
+```
+
+최신 kqueue 스냅샷에는 전용 Mac에서 얻은 서로 다른 피드백 사례 5,929개가 있으며, 이전 4,267개 스냅샷도 보존합니다. 가져오기 도구는 쓰기 전에 압축 파일 해시, 사례 형식, 파일명, 중복 피드백을 확인하며 동일 사례를 다시 가져오면 건너뜁니다. 다음 실행에는 새 작업 디렉터리를 사용하세요.
+
+```sh
+python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-fast-2026-10-08.tar.gz \
+  --expected-sha256 a52e420e36df63d1bb33edf69336b9429c507ac9966296bb398c11b50ab5e6d0 \
+  --workdir runs/kqueue-next
+./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-next
+```
+
 여러 클라이언트를 순회하려면 캠페인 실행기를 사용합니다. 대상마다 `corpus/`를 공유하고, 각 주기의 시작 기록·직전 입력·로그는 새로운 `runs/cycle-*` 디렉터리에 보존합니다. IOKit 실행 파일을 직접 사용할 때도 `--corpus-dir`로 공유 코퍼스를 지정할 수 있습니다. `--cycles 0`은 중단할 때까지 반복합니다. 기본 대상 파일은 테스트 Mac에서 관찰한 Apple IOKit 진입점으로 제한합니다.
 
 ```sh
@@ -145,4 +160,4 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
 
 ## 현재 범위
 
-현재 대상은 IOKit 사용자 클라이언트의 동기 메서드 호출과 공개 IOSurface API입니다. 임의의 Mach 메시지, BSD 시스템 콜, 모든 드라이버의 유효 상태 전이, 커널 내부 커버리지 계측은 포함되지 않습니다. 따라서 발견량이나 커버리지를 보장하지 않으며, 피드백 증가가 곧 보안 취약점을 뜻하지도 않습니다. 패닉을 발견하면 재현 입력과 리포트를 보존하고 원인을 따로 분석해야 합니다.
+현재 대상은 IOKit 사용자 클라이언트의 동기 메서드 호출, 공개 IOSurface API, 일부 kqueue 이벤트 필터입니다. 임의의 Mach 메시지, 그 밖의 BSD 시스템 콜, 모든 드라이버의 유효 상태 전이, 커널 내부 커버리지 계측은 포함되지 않습니다. 따라서 발견량이나 커버리지를 보장하지 않으며, 피드백 증가가 곧 보안 취약점을 뜻하지도 않습니다. 패닉을 발견하면 재현 입력과 리포트를 보존하고 원인을 따로 분석해야 합니다.

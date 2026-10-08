@@ -172,6 +172,9 @@ def main() -> None:
             continue
         if run_info.get("class") == "IOSurfacePublicAPI":
             replay = ["./build/odyssey-surface", "replay", "--case", str(destination)]
+        elif run_info.get("class") == "KqueuePublicAPI":
+            replay = ["./build/odyssey-kqueue", "replay", "--case", str(destination),
+                      "--workdir", str(run_dir)]
         else:
             replay = ["./build/odyssey-fuzz", "replay", "--class", run_info.get("class", "CLASS"),
                       "--type", run_info.get("type", "0"), "--case", str(destination)]

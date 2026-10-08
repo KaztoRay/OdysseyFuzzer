@@ -3,7 +3,7 @@ CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -pthread
 LDFLAGS := -framework IOKit -framework CoreFoundation
 
 .PHONY: all clean test
-all: build/odyssey-fuzz build/odyssey-surface build/known-44285
+all: build/odyssey-fuzz build/odyssey-surface build/odyssey-kqueue build/known-44285
 
 build/odyssey-fuzz: src/odyssey.c
 	mkdir -p build
@@ -13,13 +13,18 @@ build/odyssey-surface: src/surface.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $< -o $@ -framework IOSurface -framework CoreFoundation
 
+build/odyssey-kqueue: src/kqueue.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $< -o $@
+
 build/known-44285: src/known_44285.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
-test: build/odyssey-fuzz build/odyssey-surface build/known-44285
+test: build/odyssey-fuzz build/odyssey-surface build/odyssey-kqueue build/known-44285
 	./build/odyssey-fuzz selftest
 	./build/odyssey-surface selftest
+	./build/odyssey-kqueue selftest
 	./build/known-44285 --selftest
 
 clean:
