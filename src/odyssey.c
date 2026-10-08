@@ -38,7 +38,7 @@ typedef struct {
 } testcase_t;
 
 typedef struct {
-    char service[128], registry_name[128], dir[1024], selector_file[1024];
+    char service[128], registry_name[128], dir[1024], corpus_dir[1150], selector_file[1024];
     uint32_t open_type, selector_start, selector_max, max_bytes, max_scalars, workers;
     uint32_t checkpoint_every, type_max, success_bias;
     uint64_t duration, iterations, seed;
@@ -91,7 +91,7 @@ static void usage(FILE *out) {
         "  odyssey-fuzz fuzz --class IOKitClass [options]\n"
         "  odyssey-fuzz replay --class IOKitClass --case path [--type N]\n"
         "  odyssey-fuzz selftest\n\n"
-        "Options: --type N (default 0), --name REGISTRY_NAME, --workdir PATH, --workers N,\n"
+        "Options: --type N (default 0), --name REGISTRY_NAME, --workdir PATH, --corpus-dir PATH, --workers N,\n"
         "  --duration SEC, --iterations N, --selector-max N,\n"
         "  --max-bytes N, --max-scalars N, --seed N, --selector-file PATH,\n"
         "  --checkpoint-every N (1=durable, larger=faster), --type-max N,\n"
@@ -162,8 +162,8 @@ static uint64_t case_hash(const testcase_t *tc) {
 static bool save_case(state_t *s, const testcase_t *tc) {
     char path[1280], tmp[1280];
     uint64_t h = case_hash(tc);
-    int n = snprintf(path, sizeof(path), "%s/corpus/%016" PRIx64 ".case", s->cfg.dir, h);
-    int m = snprintf(tmp, sizeof(tmp), "%s/corpus/.%016" PRIx64 ".%d.tmp", s->cfg.dir, h, getpid());
+    int n = snprintf(path, sizeof(path), "%s/%016" PRIx64 ".case", s->cfg.corpus_dir, h);
+    int m = snprintf(tmp, sizeof(tmp), "%s/.%016" PRIx64 ".%d.tmp", s->cfg.corpus_dir, h, getpid());
     if (n < 0 || m < 0 || (size_t)n >= sizeof(path) || (size_t)m >= sizeof(tmp)) return false;
     int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (fd < 0) return false;
@@ -200,7 +200,7 @@ static bool append_case(state_t *s, const testcase_t *tc, bool result_observed) 
 
 static void load_corpus(state_t *s) {
     char pattern[1280];
-    snprintf(pattern, sizeof(pattern), "%s/corpus", s->cfg.dir);
+    snprintf(pattern, sizeof(pattern), "%s", s->cfg.corpus_dir);
     DIR *dir = opendir(pattern);
     if (!dir) return;
     struct dirent *ent;
@@ -548,24 +548,44 @@ static void print_stats(state_t *s) {
         s->bad_arguments, s->other_returns, s->errors);
 }
 
+static bool write_run_end(const char *dir, int status) {
+    char path[1150];
+    int n = snprintf(path, sizeof(path), "%s/run-end", dir);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) { perror(path); return false; }
+    bool ok = dprintf(fd, "ended=%lld\nstatus=%d\n", (long long)time(NULL), status) > 0 &&
+        fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    return ok;
+}
+
 static int fuzz(config_t cfg) {
+    if (!cfg.corpus_dir[0]) {
+        int n = snprintf(cfg.corpus_dir, sizeof(cfg.corpus_dir), "%s/corpus", cfg.dir);
+        if (n < 0 || (size_t)n >= sizeof(cfg.corpus_dir)) return 1;
+    }
     if (!make_dir(cfg.dir)) return 1;
-    char corpus_dir[1150];
-    snprintf(corpus_dir, sizeof(corpus_dir), "%s/corpus", cfg.dir);
-    if (!make_dir(corpus_dir)) return 1;
+    if (!make_dir(cfg.corpus_dir)) return 1;
     char marker[1150];
-    snprintf(marker, sizeof(marker), "%s/run-start", cfg.dir);
-    int marker_fd = open(marker, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    int n = snprintf(marker, sizeof(marker), "%s/run-start", cfg.dir);
+    if (n < 0 || (size_t)n >= sizeof(marker)) return 1;
+    int marker_fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (marker_fd < 0) { perror(marker); return 1; }
-    dprintf(marker_fd, "class=%s\nname=%s\ntype=%u\nstarted=%lld\n",
-        cfg.service, cfg.registry_name, cfg.open_type, (long long)time(NULL));
-    fsync(marker_fd);
-    close(marker_fd);
+    bool marker_ok = dprintf(marker_fd, "class=%s\nname=%s\ntype=%u\nstarted=%lld\n",
+        cfg.service, cfg.registry_name, cfg.open_type, (long long)time(NULL)) > 0 &&
+        fsync(marker_fd) == 0;
+    if (close(marker_fd)) marker_ok = false;
+    if (!marker_ok) { unlink(marker); return 1; }
     state_t *s = calloc(1, sizeof(*s));
-    if (!s) return 1;
+    if (!s) { write_run_end(cfg.dir, 1); return 1; }
     s->cfg = cfg;
-    pthread_mutex_init(&s->lock, NULL);
-    if (!load_selectors(s)) { free(s); return 1; }
+    if (pthread_mutex_init(&s->lock, NULL)) {
+        free(s); write_run_end(cfg.dir, 1); return 1;
+    }
+    if (!load_selectors(s)) {
+        pthread_mutex_destroy(&s->lock); free(s); write_run_end(cfg.dir, 1); return 1;
+    }
     load_corpus(s);
     fprintf(stderr, "Loaded %zu corpus cases (%zu eligible successes); class=%s type=%u workers=%u active_selectors=%u success_bias=%u\n",
         s->count, s->successful_count, cfg.service, cfg.open_type, cfg.workers,
@@ -573,16 +593,24 @@ static int fuzz(config_t cfg) {
     clock_gettime(CLOCK_MONOTONIC, &s->started);
     pthread_t *threads = calloc(cfg.workers, sizeof(*threads));
     worker_t *workers = calloc(cfg.workers, sizeof(*workers));
-    if (!threads || !workers) { free(threads); free(workers); free(s); return 1; }
+    if (!threads || !workers) {
+        free(threads); free(workers);
+        for (size_t i = 0; i < s->count; i++) free(s->corpus[i]);
+        pthread_mutex_destroy(&s->lock); free(s); write_run_end(cfg.dir, 1); return 1;
+    }
+    uint32_t started_workers = 0;
+    bool launch_error = false;
     for (uint32_t i = 0; i < cfg.workers; i++) {
         workers[i] = (worker_t){.state=s, .id=i, .rng=mix(cfg.seed + i)};
         if (pthread_create(&threads[i], NULL, worker_main, &workers[i])) {
-            s->stop = 1; cfg.workers = i; break;
+            s->stop = 1; launch_error = true; break;
         }
+        started_workers++;
     }
-    for (uint32_t i = 0; i < cfg.workers; i++) pthread_join(threads[i], NULL);
+    for (uint32_t i = 0; i < started_workers; i++) pthread_join(threads[i], NULL);
     print_stats(s);
-    int result = s->errors ? 1 : 0;
+    int result = s->errors || launch_error ? 1 : 0;
+    if (!write_run_end(cfg.dir, result)) result = 1;
     for (size_t i = 0; i < s->count; i++) free(s->corpus[i]);
     pthread_mutex_destroy(&s->lock);
     free(threads); free(workers); free(s);
@@ -697,6 +725,7 @@ static int selftest(void) {
     char corpus_dir[1150], path[1280];
     snprintf(corpus_dir, sizeof(corpus_dir), "%s/corpus", temp);
     if (!make_dir(corpus_dir)) return 1;
+    snprintf(s->cfg.corpus_dir, sizeof(s->cfg.corpus_dir), "%s", corpus_dir);
     testcase_t sample = success;
     sample.feedback = k;
     sample.result_code = KERN_SUCCESS;
@@ -755,6 +784,7 @@ int main(int argc, char **argv) {
         {"class", required_argument, 0, 'c'}, {"name", required_argument, 0, 'n'},
         {"type", required_argument, 0, 't'},
         {"workdir", required_argument, 0, 'd'}, {"workers", required_argument, 0, 'w'},
+        {"corpus-dir", required_argument, 0, 'K'},
         {"duration", required_argument, 0, 'D'}, {"iterations", required_argument, 0, 'i'},
         {"selector-max", required_argument, 0, 'S'},
         {"selector-start", required_argument, 0, 'Q'},
@@ -774,6 +804,7 @@ int main(int argc, char **argv) {
         if (opt == 'c') { if (strlen(optarg) >= sizeof(cfg.service)) return 2; strcpy(cfg.service, optarg); continue; }
         if (opt == 'n') { if (strlen(optarg) >= sizeof(cfg.registry_name)) return 2; strcpy(cfg.registry_name, optarg); continue; }
         if (opt == 'd') { if (strlen(optarg) >= sizeof(cfg.dir)) return 2; strcpy(cfg.dir, optarg); continue; }
+        if (opt == 'K') { if (strlen(optarg) >= sizeof(cfg.corpus_dir)) return 2; strcpy(cfg.corpus_dir, optarg); continue; }
         if (opt == 'f') { case_path = optarg; continue; }
         if (opt == 'F') { if (strlen(optarg) >= sizeof(cfg.selector_file)) return 2; strcpy(cfg.selector_file, optarg); continue; }
         if (!parse_u64(optarg, &num)) { fprintf(stderr, "Invalid number: %s\n", optarg); return 2; }

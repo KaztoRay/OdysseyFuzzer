@@ -50,6 +50,8 @@ IOSurface の構造化された API 経路は次のように試します。明�
 
 複数プロセスで実行するには `python3 scripts/surface-campaign.py --workers 2 --duration 300` を使用します。ワーカーは直前の入力を別々に保持し、コーパスのディレクトリを共有します。起動時には、現在のサイズ制限を満たす旧 IOSurface ケースを一度再実行して作成の成否を記録します。成功したケースは変異元としてより頻繁に選ばれます。新しい制限を超える旧ケースは削除せず、読み飛ばします。
 
+保存した入力には実行前に 1 回、2 回、または 4 回の構造的な変異を加えます。並行実行を有効にした場合は、保存済みの実行モードも一部再利用します。IOSurface のベースアドレスに書き込む前に、そのアドレスが書き込み可能なプロセスメモリに属するか確認します。以前ファザー自体を終了させた入力は `seeds/iosurface-unmapped-base.case` に保存しました。キャンペーンごとに新しい作業ディレクトリを指定してください。実行器は開始と終了をディスクに記録し、使用済みディレクトリを拒否して以前の直前入力とレポートの時間範囲を守ります。
+
 `odyssey-surface fuzz` と `surface-campaign.py` はどちらも `--race-percent 0-100` を受け付け、キャンペーン実行器は各ワーカーに値を渡します。既定値の `0` では並行操作を行いません。`25` を指定すると、生成したケースの約 4 分の 1 で、作成に成功した同じサーフェスを 2 スレッドが同時に操作します。3 つのモードは、プロパティの設定・コピー・削除、使用回数の増加・状態確認・減少、Mach ポートの作成・サーフェスの検索・ポートの解放です。選択されたモードはケースに保存され、`replay` で再実行できますが、スレッドの実行順序は変わる場合があります。サーフェスを作成できなければ、指定された並行操作も完了しません。
 
 ```sh
@@ -58,10 +60,10 @@ python3 scripts/surface-campaign.py --workers 2 --duration 300 \
 ./build/odyssey-surface replay --case runs/IOSurface-race/pending-surface-0.case
 ```
 
-IOSurface のファジングを続ける際は、新しい `seeds/iosurface-race-2026-10-08.tar.gz` スナップショットを使ってください。並行操作の入力を含む 13,298 件のケースが構造検証に合格しました。読み取り専用の検査では、ゼロ以外のフィードバックキーの重複とファイル名の衝突はそれぞれ 0 件でした。これはコーパスの品質に関する結果であり、脆弱性の発見を意味しません。以前の `seeds/iosurface-2026-10-08.tar.gz` の 3,696 件は基準資料として残しています。取り込みツールはバージョン付きアーカイブを SHA-256 マニフェストと照合し、同一ファイルは読み飛ばし、衝突するファイルは上書きしません。
+IOSurface のファジングを続ける際は、最新の `seeds/iosurface-race-safe-2026-10-08.tar.gz` スナップショットを使ってください。並行操作の入力を含む 17,410 件のケースが構造検証に合格しました。読み取り専用の検査では、ゼロ以外のフィードバックキーの重複とファイル名の衝突はそれぞれ 0 件でした。これはコーパスの品質に関する結果であり、脆弱性の発見を意味しません。以前の 13,298 件の並行実行スナップショットと 3,696 件の基準資料も残しています。取り込みツールはバージョン付きアーカイブを SHA-256 マニフェストと照合し、同一ファイルは読み飛ばし、衝突するファイルは上書きしません。
 
 ```sh
-python3 scripts/import-corpus.py --archive seeds/iosurface-race-2026-10-08.tar.gz \
+python3 scripts/import-corpus.py --archive seeds/iosurface-race-safe-2026-10-08.tar.gz \
   --workdir runs/IOSurface-structured
 ```
 
@@ -69,10 +71,10 @@ python3 scripts/import-corpus.py --archive seeds/iosurface-race-2026-10-08.tar.g
 
 ```sh
 python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
-  --archive seeds/iosurface-race-2026-10-08.tar.gz
+  --archive seeds/iosurface-race-safe-2026-10-08.tar.gz
 ```
 
-複数のクライアントを巡回するにはキャンペーン実行器を使います。対象ごとに別のコーパスを維持し、`--cycles 0` は停止するまで繰り返します。既定の対象ファイルには、専用テスト Mac で確認した Apple IOKit の入口だけを含めています。
+複数のクライアントを巡回するにはキャンペーン実行器を使います。対象ごとの `corpus/` を共有し、各サイクルの開始記録、直前の入力、ログを新しい `runs/cycle-*` ディレクトリに保存します。IOKit バイナリを直接使う場合も `--corpus-dir` で共有コーパスを指定できます。`--cycles 0` は停止するまで繰り返します。既定の対象ファイルには、専用テスト Mac で確認した Apple IOKit の入口だけを含めています。
 
 ```sh
 python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seconds 60 \
@@ -113,7 +115,7 @@ python3 scripts/summarize-profiles.py profiles/macos-26A434/profile-*.tsv
 python3 scripts/collect-panics.py runs/IOHIDSystem-1
 ```
 
-収集器は、実行開始後の `.panic`、カーネルを示す名前の一部の `.ips`、その実行中に更新された直前の入力を `panics/` にコピーします。完全に同じレポートは SHA-256 で識別します。パニックレポートがない場合、マニフェストの状態は `no_panic_report` です。macOS が別形式を使う場合は原本も保存してください。
+収集器は、その実行の `.panic`、カーネルを示す名前の一部の `.ips`、各ワーカーの直前の入力を `panics/` にコピーします。収集ごとに `panics/collections/` の下へ変更しないマニフェストを保存し、旧ツール向けに `panics/manifest.json` には最新結果の写しを置きます。開始と終了の記録があれば、その間のレポートだけを結び付けます。終了記録がなければ実行との関連は不確実と示します。完全に同じ原本は SHA-256 で識別し、どの実行で観察したかも別に記録します。パニックレポートがない場合、マニフェストの状態は `no_panic_report` です。macOS が別形式を使う場合は原本も保存してください。
 
 `python3 scripts/triage-findings.py runs --list` でグループ化された結果を表示できます。`--list` を省くと初めて見つかったグループだけを表示します。処理済みレポートは再度発見件数に含めません。十分な根拠がないレポートは、別の原因を誤って統合しないよう、原本が完全に同じ場合だけまとめます。
 
@@ -127,7 +129,7 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
   --duration 5 --iterations 5000000
 ```
 
-`not_reproduced_in_this_run` は、その実行でパニックを観測しなかったという意味です。`previously_disclosed_candidate` や `possible_post_fix_regression` も脆弱性の確定を意味しません。カーネルレポートと OS バージョンを人が確認する必要があります。
+`not_reproduced_in_this_run` は、その実行でパニックを観測しなかったという意味です。レポートがあれば `unverified_panic_candidate` と記録します。既知の CVE のテスト経路で発生しただけでは、その CVE の再現や修正後の回帰とは判定しません。脆弱性を主張する前に、カーネルレポート、固有のシグネチャ、OS バージョンを確認する必要があります。
 
 ## リモートの簡易テスト
 

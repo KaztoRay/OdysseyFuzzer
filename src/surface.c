@@ -2,6 +2,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -254,7 +256,10 @@ static void normalize(surface_case_t *tc) {
 }
 
 static void generate(surface_case_t *tc, const config_t *cfg) {
-    if (corpus_count && rnd(10) < 7) {
+    bool from_corpus = corpus_count && rnd(10) < 7;
+    bool seeded_race = false;
+    unsigned seeded_mode = 0;
+    if (from_corpus) {
         uint32_t chosen = rnd(corpus_count);
         if (rnd(5) != 0) {
             for (unsigned attempt = 0; attempt < 6; attempt++) {
@@ -263,6 +268,8 @@ static void generate(surface_case_t *tc, const config_t *cfg) {
             }
         }
         *tc = *corpus[chosen];
+        seeded_race = (tc->operation_mask & RACE_OPERATION) != 0;
+        seeded_mode = race_mode(tc);
     } else {
         memset(tc, 0, sizeof(*tc));
         tc->width = dims[rnd(sizeof(dims) / sizeof(dims[0]))];
@@ -276,34 +283,55 @@ static void generate(surface_case_t *tc, const config_t *cfg) {
         if (rnd(3) == 0) tc->operation_mask |= 64;
         tc->data_len = rnd(33);
     }
-    switch (rnd(15)) {
-    case 0: tc->width = dims[rnd(sizeof(dims) / sizeof(dims[0]))]; break;
-    case 1: tc->height = dims[rnd(sizeof(dims) / sizeof(dims[0]))]; break;
-    case 2: tc->bytes_per_element = elems[rnd(sizeof(elems) / sizeof(elems[0]))]; break;
-    case 3: tc->pixel_format = pixels[rnd(sizeof(pixels) / sizeof(pixels[0]))]; break;
-    case 4: tc->optional_mask ^= 1; break;
-    case 5: tc->optional_mask ^= 2; break;
-    case 6: tc->optional_mask ^= 4; break;
-    case 7: tc->bytes_per_row = tc->width * tc->bytes_per_element + rnd(3); break;
-    case 8: tc->alloc_size = tc->width * tc->height * tc->bytes_per_element + rnd(3); break;
-    case 9: tc->offset = rnd(2) ? 0 : (1U << rnd(16)); break;
-    case 10: tc->data_len = rnd(sizeof(tc->data) + 1); break;
-    case 11: tc->operation_mask ^= 1U << rnd(4); break;
-    case 12: tc->operation_mask ^= 16; break;
-    case 13: tc->operation_mask ^= 32; break;
-    case 14: tc->operation_mask ^= 64; break;
+    unsigned roll = from_corpus ? rnd(10) : 0;
+    unsigned mutations = roll < 6 ? 1 : roll < 9 ? 2 : 4;
+    for (unsigned step = 0; step < mutations; step++) {
+        switch (rnd(15)) {
+        case 0: tc->width = dims[rnd(sizeof(dims) / sizeof(dims[0]))]; break;
+        case 1: tc->height = dims[rnd(sizeof(dims) / sizeof(dims[0]))]; break;
+        case 2: tc->bytes_per_element = elems[rnd(sizeof(elems) / sizeof(elems[0]))]; break;
+        case 3: tc->pixel_format = pixels[rnd(sizeof(pixels) / sizeof(pixels[0]))]; break;
+        case 4: tc->optional_mask ^= 1; break;
+        case 5: tc->optional_mask ^= 2; break;
+        case 6: tc->optional_mask ^= 4; break;
+        case 7: tc->bytes_per_row = tc->width * tc->bytes_per_element + rnd(3); break;
+        case 8: tc->alloc_size = tc->width * tc->height * tc->bytes_per_element + rnd(3); break;
+        case 9: tc->offset = rnd(2) ? 0 : (1U << rnd(16)); break;
+        case 10: tc->data_len = rnd(sizeof(tc->data) + 1); break;
+        case 11: tc->operation_mask ^= 1U << rnd(4); break;
+        case 12: tc->operation_mask ^= 16; break;
+        case 13: tc->operation_mask ^= 32; break;
+        case 14: tc->operation_mask ^= 64; break;
+        }
     }
     if (tc->data_len) tc->data[rnd(tc->data_len)] = (uint8_t)rand64();
     normalize(tc);
     tc->operation_mask &= ~(RACE_OPERATION | RACE_MODE_MASK);
-    if (cfg->race_percent && rnd(100) < cfg->race_percent)
-        tc->operation_mask |= RACE_OPERATION | (rnd(3) << RACE_MODE_SHIFT);
+    if (cfg->race_percent && rnd(100) < cfg->race_percent) {
+        unsigned mode = seeded_race && rnd(2) == 0 ? seeded_mode : rnd(3);
+        tc->operation_mask |= RACE_OPERATION | (mode << RACE_MODE_SHIFT);
+    }
 }
 
 static void set_number(CFMutableDictionaryRef dict, CFStringRef key, uint64_t value) {
     int64_t signed_value = (int64_t)value;
     CFNumberRef number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &signed_value);
     if (number) { CFDictionarySetValue(dict, key, number); CFRelease(number); }
+}
+
+static bool writable_byte(const void *pointer) {
+    if (!pointer) return false;
+    mach_vm_address_t address = (mach_vm_address_t)(uintptr_t)pointer;
+    mach_vm_address_t start = address;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &start, &size,
+        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
+    if (MACH_PORT_VALID(object)) mach_port_deallocate(mach_task_self(), object);
+    return kr == KERN_SUCCESS && start <= address && address - start < size &&
+        (info.protection & VM_PROT_WRITE) != 0;
 }
 
 static void *race_worker_main(void *arg) {
@@ -422,11 +450,13 @@ static result_t execute(const surface_case_t *tc) {
     if (out.lock_result == KERN_SUCCESS) {
         out.locked = true;
         void *base = IOSurfaceGetBaseAddress(surface);
-        if (base && out.alloc_size) ((volatile uint8_t *)base)[0] ^= (uint8_t)tc->width;
+        if (tc->width && tc->height && out.alloc_size && writable_byte(base))
+            ((volatile uint8_t *)base)[0] ^= (uint8_t)tc->width;
         for (uint32_t i = 0; i < out.plane_count && i < 2; i++) {
             void *plane_base = IOSurfaceGetBaseAddressOfPlane(surface, i);
-            if (plane_base && IOSurfaceGetBytesPerRowOfPlane(surface, i) &&
-                IOSurfaceGetHeightOfPlane(surface, i))
+            if (tc->width && tc->height &&
+                IOSurfaceGetBytesPerRowOfPlane(surface, i) &&
+                IOSurfaceGetHeightOfPlane(surface, i) && writable_byte(plane_base))
                 ((volatile uint8_t *)plane_base)[0] ^= (uint8_t)(tc->height + i);
         }
         IOSurfaceUnlock(surface, 0, &seed);
@@ -606,6 +636,13 @@ int main(int argc, char **argv) {
     }
     rng_state = mix(cfg.seed);
     if (!strcmp(argv[1], "selftest")) {
+        uint8_t writable = 0;
+        if (!writable_byte(&writable) || writable_byte((void *)(uintptr_t)1)) return 1;
+        void *inaccessible = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (inaccessible == MAP_FAILED) return 1;
+        bool rejected = !writable_byte(inaccessible);
+        munmap(inaccessible, 4096);
+        if (!rejected) return 1;
         if (feedback_present(0x1234) || feedback_present(0x5678)) return 1;
         feedback_add(0x1234);
         feedback_add(0x1234);
@@ -624,6 +661,31 @@ int main(int argc, char **argv) {
             modes[race_mode(&race_case)] = true;
         }
         if (!modes[0] || !modes[1] || !modes[2]) return 1;
+        surface_case_t race_seed = {
+            .magic=CASE_MAGIC, .version=CASE_VERSION, .width=64, .height=64,
+            .bytes_per_element=4, .operation_mask=RACE_OPERATION | (2U << RACE_MODE_SHIFT),
+            .result_flags=RESULT_OBSERVED | 1U
+        };
+        corpus[0] = &race_seed;
+        corpus_count = 1;
+        rng_state = mix(UINT64_C(0x526163654d6f6465));
+        cfg.race_percent = 0;
+        for (unsigned i = 0; i < 100; i++) {
+            surface_case_t generated;
+            generate(&generated, &cfg);
+            if (!valid_case(&generated) || (generated.operation_mask & RACE_OPERATION)) return 1;
+        }
+        cfg.race_percent = 100;
+        unsigned reused_mode = 0;
+        for (unsigned i = 0; i < 1000; i++) {
+            surface_case_t generated;
+            generate(&generated, &cfg);
+            if (!valid_case(&generated) || !(generated.operation_mask & RACE_OPERATION)) return 1;
+            reused_mode += race_mode(&generated) == 2;
+        }
+        corpus_count = 0;
+        corpus[0] = NULL;
+        if (reused_mode < 400) return 1;
         surface_case_t original = {0}, loaded;
         original.magic = CASE_MAGIC;
         original.version = 1;
@@ -682,10 +744,17 @@ int main(int argc, char **argv) {
     snprintf(pending, sizeof(pending), "%s/pending-surface-%u.case", cfg.workdir, cfg.worker_id);
     snprintf(marker, sizeof(marker), "%s/run-start", cfg.workdir);
     if (!make_dir(corpus_dir)) { perror(corpus_dir); return 1; }
-    FILE *mark = fopen(marker, "w");
-    if (!mark) return 1;
-    fprintf(mark, "class=IOSurfacePublicAPI\nname=IOSurface\ntype=0\nstarted=%lld\n", (long long)time(NULL));
-    fclose(mark);
+    int mark_fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (mark_fd >= 0) {
+        char metadata[160];
+        int length = snprintf(metadata, sizeof(metadata),
+            "class=IOSurfacePublicAPI\nname=IOSurface\ntype=0\nstarted=%lld\n",
+            (long long)time(NULL));
+        bool ok = length > 0 && (size_t)length < sizeof(metadata) &&
+            write_all(mark_fd, metadata, (size_t)length) && fsync(mark_fd) == 0;
+        if (close(mark_fd)) ok = false;
+        if (!ok) return 1;
+    } else if (errno != EEXIST) return 1;
     int pending_fd = open(pending, O_CREAT | O_RDWR, 0600);
     if (pending_fd < 0) return 1;
     signal(SIGINT, on_signal);

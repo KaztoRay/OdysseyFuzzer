@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy kernel panic reports and the last in-flight inputs into a run directory."""
+"""Preserve panic reports and in-flight inputs in per-collection manifests."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
+import uuid
 
 
 def command_output(*args: str) -> str | None:
@@ -21,30 +22,110 @@ def command_output(*args: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def utc_timestamp(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+def save_bytes(path: Path, contents: bytes) -> None:
+    """Create a content-addressed copy once, without replacing earlier evidence."""
+    temporary = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
+    try:
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            output.write(contents)
+            output.flush()
+            os.fsync(output.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if path.read_bytes() != contents:
+                raise ValueError(f"evidence filename collision: {path}")
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def save_json(path: Path, data: dict, *, replace: bool = False) -> None:
+    contents = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if not replace:
+        save_bytes(path, contents)
+        return
+    temporary = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
+    try:
+        save_bytes(temporary, contents)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def preserve_legacy_manifest(out_dir: Path) -> None:
+    """Keep the last manifest written by older collectors before replacing its path."""
+    legacy = out_dir / "manifest.json"
+    if not legacy.is_file():
+        return
+    original = legacy.read_bytes()
+    try:
+        if json.loads(original).get("collection_id"):
+            return
+    except (ValueError, AttributeError):
+        pass
+    directory = out_dir / "collections" / f"legacy-{hashlib.sha256(original).hexdigest()}"
+    directory.mkdir(parents=True, exist_ok=True)
+    save_bytes(directory / "manifest.json", original)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--reports-dir", type=Path, action="append")
+    parser.add_argument("--since", type=float, help="report file mtime lower bound, Unix seconds")
+    parser.add_argument("--until", type=float, help="report file mtime upper bound, Unix seconds")
     args = parser.parse_args()
     run_dir = args.run_dir.resolve()
     if not run_dir.is_dir():
         parser.error(f"run directory does not exist: {run_dir}")
 
-    out_dir = run_dir / "panics"
-    out_dir.mkdir(exist_ok=True)
     marker = run_dir / "run-start"
-    since = marker.stat().st_mtime if marker.exists() else 0
+    if not marker.is_file() and args.since is None:
+        parser.error("run-start is missing; provide --since to collect without run attribution")
+    if marker.is_file():
+        with marker.open("rb") as source:
+            marker_bytes = source.read()
+            marker_mtime_ns = os.fstat(source.fileno()).st_mtime_ns
+    else:
+        marker_bytes = b""
+        marker_mtime_ns = None
+    marker_sha256 = hashlib.sha256(marker_bytes).hexdigest() if marker_bytes else None
+    since = args.since if args.since is not None else marker_mtime_ns / 1_000_000_000
+    until = args.until
+    run_end = run_dir / "run-end"
+    if until is None and run_end.is_file() and run_end.stat().st_mtime > since:
+        until = run_end.stat().st_mtime
+    if until is not None and until <= since:
+        parser.error("--until must be after --since")
     run_info = {}
-    if marker.exists():
-        for line in marker.read_text(encoding="utf-8", errors="replace").splitlines():
-            if "=" in line:
-                key, value = line.split("=", 1)
-                run_info[key] = value
+    for line in marker_bytes.decode("utf-8", errors="replace").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            run_info[key] = value
+    run_id = hashlib.sha256(
+        f"{run_dir}\n{marker_mtime_ns}\n{marker_sha256}\n{since}".encode()
+    ).hexdigest()
+
+    out_dir = run_dir / "panics"
+    reports_out = out_dir / "reports"
+    inputs_out = out_dir / "inputs"
+    reports_out.mkdir(parents=True, exist_ok=True)
+    inputs_out.mkdir(parents=True, exist_ok=True)
+    collection_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + \
+        f"-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    collection_dir = out_dir / "collections" / collection_id
+    collection_dir.mkdir(parents=True)
     directories = args.reports_dir or [
         Path("/Library/Logs/DiagnosticReports"),
         Path.home() / "Library/Logs/DiagnosticReports",
     ]
     copied = []
+    errors = []
     for directory in directories:
         if not directory.is_dir():
             continue
@@ -52,21 +133,43 @@ def main() -> None:
         reports.update(report for report in directory.glob("*.ips")
                        if report.name.lower().startswith(("kernel-", "kernel_", "panic-", "panic_")))
         for report in sorted(reports):
-            if report.stat().st_mtime < since:
+            try:
+                before = report.stat()
+                report_mtime = before.st_mtime
+                if report_mtime < since or (until is not None and report_mtime >= until):
+                    continue
+                contents = report.read_bytes()
+                after = report.stat()
+                if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                    errors.append(f"{report}: changed while being read")
+                    continue
+                digest = hashlib.sha256(contents).hexdigest()
+                destination = reports_out / f"{digest}{report.suffix}"
+                save_bytes(destination, contents)
+            except OSError as exc:
+                errors.append(f"{report}: {exc}")
                 continue
-            digest = hashlib.sha256(report.read_bytes()).hexdigest()
-            destination = out_dir / f"{digest[:16]}{report.suffix}"
-            if not destination.exists():
-                shutil.copy2(report, destination)
-            copied.append({"source": str(report), "copy": str(destination), "sha256": digest})
+            copied.append({"source": str(report), "copy": str(destination), "sha256": digest,
+                           "source_mtime_utc": utc_timestamp(report_mtime)})
 
     pending = []
     for case in sorted(run_dir.glob("pending-*.case")):
-        if case.stat().st_mtime < since:
+        try:
+            before = case.stat()
+            case_mtime = before.st_mtime
+            if case_mtime < since or (until is not None and case_mtime >= until):
+                continue
+            contents = case.read_bytes()
+            after = case.stat()
+            if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                errors.append(f"{case}: changed while being read")
+                continue
+            digest = hashlib.sha256(contents).hexdigest()
+            destination = inputs_out / f"{case.stem}-{digest}.case"
+            save_bytes(destination, contents)
+        except OSError as exc:
+            errors.append(f"{case}: {exc}")
             continue
-        digest = hashlib.sha256(case.read_bytes()).hexdigest()[:16]
-        destination = out_dir / f"{case.stem}-{digest}.case"
-        shutil.copy2(case, destination)
         if run_info.get("class") == "IOSurfacePublicAPI":
             replay = ["./build/odyssey-surface", "replay", "--case", str(destination)]
         else:
@@ -74,16 +177,17 @@ def main() -> None:
                       "--type", run_info.get("type", "0"), "--case", str(destination)]
             if run_info.get("name"):
                 replay.extend(["--name", run_info["name"]])
-        pending.append({"path": str(destination), "sha256_prefix": digest,
+        pending.append({"path": str(destination), "sha256": digest,
+                        "sha256_prefix": digest[:16], "source_mtime_utc": utc_timestamp(case_mtime),
                         "replay_command": replay})
 
     known_regression = None
     known_input = run_dir / "input.bin"
     if run_info.get("known_issue_id") and known_input.is_file():
-        digest = hashlib.sha256(known_input.read_bytes()).hexdigest()
-        destination = out_dir / f"known-input-{digest[:16]}.bin"
-        if not destination.exists():
-            shutil.copy2(known_input, destination)
+        contents = known_input.read_bytes()
+        digest = hashlib.sha256(contents).hexdigest()
+        destination = inputs_out / f"known-input-{digest}.bin"
+        save_bytes(destination, contents)
         known_regression = {
             "id": run_info["known_issue_id"], "input": str(destination),
             "input_sha256": digest,
@@ -94,8 +198,17 @@ def main() -> None:
         }
 
     manifest = {
+        "collection_id": collection_id,
+        "run_id": run_id,
         "collected_at_utc": datetime.now(timezone.utc).isoformat(),
         "validation_status": "unverified_candidate" if copied else "no_panic_report",
+        "attribution": {
+            "status": "bounded_time_window" if until is not None else "unbounded_time_window",
+            "start_utc": utc_timestamp(since),
+            "end_utc": utc_timestamp(until) if until is not None else None,
+            "basis": "report_file_mtime",
+            "run_marker_sha256": marker_sha256,
+        },
         "run": run_info,
         "environment": {
             "machine": platform.machine(), "kernel": platform.release(),
@@ -106,11 +219,13 @@ def main() -> None:
         "reports": copied,
         "last_pending_cases": pending,
         "known_regression": known_regression,
+        "collection_errors": errors,
     }
-    (out_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    print(f"reports={len(copied)} pending_cases={len(pending)} output={out_dir}")
+    save_json(collection_dir / "manifest.json", manifest)
+    preserve_legacy_manifest(out_dir)
+    save_json(out_dir / "manifest.json", manifest, replace=True)
+    print(f"reports={len(copied)} pending_cases={len(pending)} "
+          f"manifest={collection_dir / 'manifest.json'} output={out_dir}")
 
 
 if __name__ == "__main__":

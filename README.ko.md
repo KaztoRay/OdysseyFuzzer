@@ -52,6 +52,8 @@ IOSurface의 구조화된 API 경로를 시험하려면 다음 명령을 사용�
 
 여러 프로세스로 실행하려면 `python3 scripts/surface-campaign.py --workers 2 --duration 300`을 사용합니다. 워커별 마지막 입력을 별도 파일에 남기고 코퍼스 디렉터리를 공유합니다. 이전 IOSurface 코퍼스 중 현재 크기 제한을 통과하는 입력은 시작 시 한 번 재실행해 성공 여부를 기록합니다. 이후에는 표면 생성에 성공한 입력을 변이의 출발점으로 더 자주 선택합니다. 크기 제한을 넘는 과거 입력은 삭제하지 않고 건너뜁니다.
 
+저장된 입력에는 실행 전 구조 변이를 1회, 2회 또는 4회 적용합니다. 병렬 실행을 켠 경우에는 저장된 실행 모드를 일부 재사용합니다. IOSurface의 기준 주소에 쓰기 전에 실제로 쓰기 가능한 프로세스 메모리인지 검사합니다. 이전에 퍼저 자체를 종료시킨 입력은 `seeds/iosurface-unmapped-base.case`에 보존했습니다. 캠페인마다 새 작업 디렉터리를 사용하세요. 실행기는 시작·종료 시각을 디스크에 기록하고 이미 사용한 디렉터리는 거부해 이전 직전 입력과 리포트 시간 범위를 보존합니다.
+
 `odyssey-surface fuzz`와 `surface-campaign.py` 모두 `--race-percent 0-100`을 받으며, 캠페인 실행기는 이 값을 각 워커에 전달합니다. 기본값 `0`은 동시 작업을 사용하지 않습니다. `25`로 지정하면 생성 입력의 약 4분의 1에서 표면 생성에 성공한 경우 동일한 표면을 두 스레드가 동시에 조작합니다. 세 가지 모드는 속성 설정·복사·삭제, 사용 횟수 증가·상태 조회·감소, Mach 포트 생성·표면 조회·포트 해제입니다. 선택된 모드는 사례에 저장되므로 `replay`에서 다시 실행하지만, 스레드 실행 순서는 달라질 수 있습니다. 표면 생성에 실패하면 요청된 동시 작업도 완료되지 않습니다.
 
 ```sh
@@ -60,10 +62,10 @@ python3 scripts/surface-campaign.py --workers 2 --duration 300 \
 ./build/odyssey-surface replay --case runs/IOSurface-race/pending-surface-0.case
 ```
 
-IOSurface 퍼징을 이어서 실행할 때는 새 `seeds/iosurface-race-2026-10-08.tar.gz` 스냅샷을 사용하세요. 동시 작업 입력을 포함한 사례 13,298개가 구조 검증을 통과했습니다. 읽기 전용 점검에서 0이 아닌 피드백 키의 중복과 파일명 충돌이 각각 0건이었으며, 이는 코퍼스 품질 지표이지 취약점 발견을 뜻하지 않습니다. 이전 `seeds/iosurface-2026-10-08.tar.gz`의 사례 3,696개는 기준 자료로 보존합니다. 가져오기 도구는 버전이 있는 압축 파일을 SHA-256 매니페스트와 대조하고, 동일 파일은 건너뛰며 충돌하는 파일은 덮어쓰지 않습니다.
+IOSurface 퍼징을 이어서 실행할 때는 최신 `seeds/iosurface-race-safe-2026-10-08.tar.gz` 스냅샷을 사용하세요. 동시 작업 입력을 포함한 사례 17,410개가 구조 검증을 통과했습니다. 읽기 전용 점검에서 0이 아닌 피드백 키의 중복과 파일명 충돌이 각각 0건이었으며, 이는 코퍼스 품질 지표이지 취약점 발견을 뜻하지 않습니다. 이전 13,298개 동시 작업 스냅샷과 3,696개 기준 자료도 보존합니다. 가져오기 도구는 버전이 있는 압축 파일을 SHA-256 매니페스트와 대조하고, 동일 파일은 건너뛰며 충돌하는 파일은 덮어쓰지 않습니다.
 
 ```sh
-python3 scripts/import-corpus.py --archive seeds/iosurface-race-2026-10-08.tar.gz \
+python3 scripts/import-corpus.py --archive seeds/iosurface-race-safe-2026-10-08.tar.gz \
   --workdir runs/IOSurface-structured
 ```
 
@@ -71,10 +73,10 @@ python3 scripts/import-corpus.py --archive seeds/iosurface-race-2026-10-08.tar.g
 
 ```sh
 python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
-  --archive seeds/iosurface-race-2026-10-08.tar.gz
+  --archive seeds/iosurface-race-safe-2026-10-08.tar.gz
 ```
 
-여러 클라이언트를 순회하려면 캠페인 실행기를 사용합니다. 대상마다 별도 코퍼스를 유지하며, `--cycles 0`은 중단할 때까지 반복합니다. 기본 대상 파일은 테스트 Mac에서 관찰한 Apple IOKit 진입점으로 제한합니다.
+여러 클라이언트를 순회하려면 캠페인 실행기를 사용합니다. 대상마다 `corpus/`를 공유하고, 각 주기의 시작 기록·직전 입력·로그는 새로운 `runs/cycle-*` 디렉터리에 보존합니다. IOKit 실행 파일을 직접 사용할 때도 `--corpus-dir`로 공유 코퍼스를 지정할 수 있습니다. `--cycles 0`은 중단할 때까지 반복합니다. 기본 대상 파일은 테스트 Mac에서 관찰한 Apple IOKit 진입점으로 제한합니다.
 
 ```sh
 python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seconds 60 \
@@ -115,7 +117,7 @@ python3 scripts/summarize-profiles.py profiles/macos-26A434/profile-*.tsv
 python3 scripts/collect-panics.py runs/IOHIDSystem-1
 ```
 
-최근 실행 시작 이후 생성된 `.panic` 리포트와 이름이 `Kernel-`, `Kernel_`, `panic-`, `panic_`으로 시작하는 `.ips` 리포트, 해당 실행에서 갱신된 각 워커의 마지막 입력을 `runs/IOHIDSystem-1/panics/`에 복사합니다. 리포트는 SHA-256으로 중복을 식별합니다. 패닉 리포트가 없으면 manifest 상태는 `no_panic_report`입니다. 리포트가 다른 형식으로 저장되는 macOS 버전이라면 원본을 별도로 보관하세요.
+해당 실행의 `.panic` 리포트, 이름이 `Kernel-`, `Kernel_`, `panic-`, `panic_`으로 시작하는 `.ips` 리포트와 각 워커의 마지막 입력을 `runs/IOHIDSystem-1/panics/`에 복사합니다. 수집마다 `panics/collections/` 아래에 변경하지 않는 매니페스트를 남기고, 이전 도구를 위해 `panics/manifest.json`에는 최신 결과의 사본을 둡니다. 시작·종료 기록이 있으면 그 사이의 리포트만 연결하며 종료 기록이 없으면 실행과의 연관성이 불확실하다고 표시합니다. 동일한 원본 리포트는 SHA-256으로 식별하되 어느 실행에서 관찰됐는지도 별도로 남깁니다. 패닉 리포트가 없으면 매니페스트 상태는 `no_panic_report`입니다. macOS가 다른 형식으로 저장한 리포트는 원본을 별도로 보관하세요.
 
 수집된 리포트의 중복 그룹을 보려면 `python3 scripts/triage-findings.py runs --list`를 실행합니다. 처음 등장한 그룹만 보려면 `--list` 없이 실행합니다. 이미 처리한 원본 로그는 다시 발견으로 세지 않으며, 근거가 부족한 패닉은 다른 원인을 합쳐 버리지 않도록 정확한 원본만 중복 처리합니다.
 
@@ -129,7 +131,7 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
   --duration 5 --iterations 5000000
 ```
 
-결과의 `not_reproduced_in_this_run`은 해당 실행에서 패닉을 관찰하지 못했다는 뜻입니다. `previously_disclosed_candidate`나 `possible_post_fix_regression`도 취약점 확인 판정이 아니며, 커널 로그와 OS 버전을 별도로 확인해야 합니다.
+결과의 `not_reproduced_in_this_run`은 해당 실행에서 패닉을 관찰하지 못했다는 뜻입니다. 리포트가 나오면 `unverified_panic_candidate`로 기록합니다. 기존 CVE의 테스트 경로에서 발생했다는 사실만으로 그 CVE의 재현이나 수정 이후 회귀로 판정하지 않습니다. 취약점을 주장하기 전에 커널 로그, 고유 서명, OS 버전을 확인해야 합니다.
 
 ## 원격 스모크 테스트
 

@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -32,10 +31,11 @@ def macos_version() -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def version_numbers(value: str | None) -> tuple[int, ...] | None:
-    if not value or not re.fullmatch(r"\d+(?:\.\d+)*", value):
-        return None
-    return tuple(int(piece) for piece in value.split("."))
+def assess_run(outcome: str, report_count: int) -> str:
+    """A report during a known-path test is not proof of the disclosed bug."""
+    if outcome != "completed":
+        return outcome
+    return "unverified_panic_candidate" if report_count else "not_reproduced_in_this_run"
 
 
 def main() -> int:
@@ -75,6 +75,10 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             status = "stuck_after_kill"
     if status != "stuck_after_kill" and (workdir / "run-start").exists():
+        with (workdir / "run-end").open("x", encoding="utf-8") as marker:
+            marker.write(datetime.now(timezone.utc).isoformat() + "\n")
+            marker.flush()
+            os.fsync(marker.fileno())
         collected = subprocess.run([sys.executable, str(ROOT / "scripts/collect-panics.py"),
                                     str(workdir)], text=True, capture_output=True,
                                    timeout=30, check=False)
@@ -95,19 +99,13 @@ def main() -> int:
         else:
             triage = json.loads(triaged.stdout)
     version = macos_version()
-    fixed = version_numbers(CATALOG[args.id]["fixed_macos_version"])
-    current = version_numbers(version)
-    if status == "completed":
-        if not report_count:
-            status = "not_reproduced_in_this_run"
-        elif current and fixed and current >= fixed:
-            status = "possible_post_fix_regression"
-        else:
-            status = "known_regression_candidate"
+    status = assess_run(status, report_count)
     result = {
         "known_issue_id": args.id,
         "classification": "previously_disclosed",
         "status": status,
+        "panic_attribution": "unverified" if report_count else "none",
+        "report_time_window": (manifest.get("attribution") or {}).get("status"),
         "workdir": str(workdir),
         "macos_version": version,
         "collected_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -122,8 +120,7 @@ def main() -> int:
     }
     (workdir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, ensure_ascii=False))
-    return 0 if status in ("not_reproduced_in_this_run", "known_regression_candidate",
-                           "possible_post_fix_regression") else 1
+    return 0 if status in ("not_reproduced_in_this_run", "unverified_panic_candidate") else 1
 
 
 if __name__ == "__main__":

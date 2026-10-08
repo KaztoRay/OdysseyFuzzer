@@ -2,17 +2,38 @@
 """Rotate through openable IOKit clients and reuse each target's saved corpus."""
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+import uuid
 
 
 def run_dir(root: Path, cls: str, kind: int, name: str) -> Path:
     label = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{cls}-{kind}-{name}")[:80]
     digest = hashlib.sha256(f"{cls}\0{kind}\0{name}".encode()).hexdigest()[:10]
     return root / f"{label}-{digest}"
+
+
+def new_evidence_dir(target_dir: Path, cycle: int) -> Path:
+    parent = target_dir / "runs"
+    parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    directory = parent / f"cycle-{cycle:06d}-{stamp}-{uuid.uuid4().hex[:12]}"
+    directory.mkdir()
+    return directory
+
+
+def close_run_window(directory: Path, status: int) -> None:
+    if not (directory / "run-start").exists() or (directory / "run-end").exists():
+        return
+    with (directory / "run-end").open("x", encoding="utf-8") as marker:
+        marker.write(f"ended={int(datetime.now(timezone.utc).timestamp())}\nstatus={status}\n")
+        marker.flush()
+        os.fsync(marker.fileno())
 
 
 def main() -> int:
@@ -80,25 +101,41 @@ def main() -> int:
         while args.cycles == 0 or cycle < args.cycles:
             cycle += 1
             for cls, kind, name in sorted(targets):
-                directory = run_dir(args.root, cls, kind, name)
-                directory.mkdir(parents=True, exist_ok=True)
+                target_dir = run_dir(args.root, cls, kind, name)
+                directory = new_evidence_dir(target_dir, cycle)
+                corpus_dir = target_dir / "corpus"
                 command = [str(binary), "fuzz", "--class", cls, "--name", name,
                            "--type", str(kind), "--duration", str(args.per_target_seconds),
                            "--workers", str(args.workers), "--checkpoint-every",
-                           str(args.checkpoint_every), "--workdir", str(directory)]
+                           str(args.checkpoint_every), "--workdir", str(directory),
+                           "--corpus-dir", str(corpus_dir)]
                 selector_file = targets[(cls, kind, name)]
                 if selector_file:
                     command.extend(["--selector-file", str(selector_file)])
                 print(f"cycle={cycle} target={cls}/{kind}/{name} run={directory}", flush=True)
-                with (directory / "campaign.log").open("a", encoding="utf-8") as log:
+                timed_out = False
+                with (directory / "campaign.log").open("x", encoding="utf-8") as log:
                     proc = subprocess.Popen(command, stdout=log, stderr=log)
                     try:
                         status = proc.wait(timeout=args.per_target_seconds + 15)
                     except subprocess.TimeoutExpired:
                         proc.kill()
+                        status = proc.wait()
+                        timed_out = True
                         log.write("TIMEOUT: process did not finish; inspect pending cases and stop campaign\n")
-                        print(f"Timed out at {directory}; stopped to preserve evidence", file=sys.stderr)
-                        return 1
+                    except KeyboardInterrupt:
+                        proc.terminate()
+                        try:
+                            status = proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            status = proc.wait()
+                        raise
+                    finally:
+                        close_run_window(directory, proc.returncode if proc.returncode is not None else 1)
+                if timed_out:
+                    print(f"Timed out at {directory}; stopped to preserve evidence", file=sys.stderr)
+                    return 1
                 if status:
                     print(f"target failed with status {status}: {directory}", file=sys.stderr)
     except KeyboardInterrupt:

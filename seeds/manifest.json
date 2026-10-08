@@ -19,6 +19,18 @@
       "source_macos_version": "27.0.1",
       "source_macos_build": "26A434",
       "description": "Deduplicated IOSurface structured and concurrent API feedback cases from the dedicated test Mac."
+    },
+    {
+      "path": "iosurface-race-safe-2026-10-08.tar.gz",
+      "sha256": "486e72ebe45f536bb72bf4c6656352db134df9c8e7a2ff3326686ca962fa3336",
+      "case_count": 17410,
+      "case_format_version": 2,
+      "source_code_commit": "edd83da",
+      "source_surface_sha256": "ebab6c02cbed28c78ed4453ef9efd3d5d2def368cdb3032b511bfe0d956db94e",
+      "source_binary_sha256": "e44ef7b1e3f9ee5b8a8b428e93a809b58a85a31cb90c704807265a2970a3fcd5",
+      "source_macos_version": "27.0.1",
+      "source_macos_build": "26A434",
+      "description": "Deduplicated IOSurface concurrent feedback cases after a writable-VM guard was added to the source at edd83da; exact source and binary hashes identify the tested build."
     }
   ]
 }

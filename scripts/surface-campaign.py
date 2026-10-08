@@ -25,10 +25,20 @@ def main() -> int:
     if not binary.is_file():
         parser.error(f"binary not found: {binary}")
     args.workdir.mkdir(parents=True, exist_ok=True)
+    marker = args.workdir / "run-start"
+    if marker.exists() or (args.workdir / "run-end").exists():
+        parser.error("run directory was already used; choose a new workdir")
+    with marker.open("x", encoding="utf-8") as start_file:
+        start_file.write("class=IOSurfacePublicAPI\nname=IOSurface\ntype=0\n"
+                         f"started={int(time.time())}\n")
+        start_file.flush()
+        os.fsync(start_file.fileno())
     procs = []
     logs = []
     seed_base = int.from_bytes(os.urandom(8), "little")
     started = time.monotonic()
+    timed_out = False
+    interrupted = False
     try:
         for worker_id in range(args.workers):
             log = (args.workdir / f"worker-{worker_id}.log").open("a", encoding="utf-8")
@@ -50,17 +60,33 @@ def main() -> int:
                 for proc in procs:
                     if proc.poll() is None:
                         proc.kill()
-                print("Worker timeout; inspect pending cases and stop this campaign", file=sys.stderr)
-                return 1
+                timed_out = True
+                break
             time.sleep(0.25)
     except KeyboardInterrupt:
+        interrupted = True
         for proc in procs:
             if proc.poll() is None:
                 proc.terminate()
-        return 130
     finally:
         for log in logs:
             log.close()
+    for proc in procs:
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    with (args.workdir / "run-end").open("x", encoding="utf-8") as end_file:
+        end_file.write(f"ended={int(time.time())}\n"
+                       f"worker_statuses={','.join(str(proc.returncode) for proc in procs)}\n")
+        end_file.flush()
+        os.fsync(end_file.fileno())
+    if timed_out:
+        print("Worker timeout; inspect pending cases and stop this campaign", file=sys.stderr)
+        return 1
+    if interrupted:
+        return 130
     for worker_id, proc in enumerate(procs):
         tail = (args.workdir / f"worker-{worker_id}.log").read_text(errors="replace").splitlines()
         print(f"worker={worker_id} status={proc.returncode} {tail[-1] if tail else ''}")

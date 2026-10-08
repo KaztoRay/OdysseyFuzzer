@@ -50,6 +50,8 @@ Use the structured IOSurface fuzzer to exercise its API paths. Explicit allocati
 
 Run multiple processes with `python3 scripts/surface-campaign.py --workers 2 --duration 300`. Workers keep separate pending inputs and share a corpus directory. At startup, older IOSurface cases that satisfy current size limits are replayed once to record whether they created a surface. Cases that succeeded are then selected more often for mutation. Older cases that exceed the new limits stay on disk but are skipped.
 
+Corpus seeds receive one, two, or four bounded structural mutations before execution. When races are enabled, some cases retain their saved race mode. The fuzzer checks whether an IOSurface base address belongs to writable process memory before touching it; `seeds/iosurface-unmapped-base.case` preserves an input that previously crashed the fuzzer itself. Give each campaign a new work directory. The runner records durable start and end markers and rejects reused run directories so earlier pending inputs and report time windows remain available.
+
 Both `odyssey-surface fuzz` and `surface-campaign.py` accept `--race-percent 0-100`; the campaign runner passes it to each worker. The default is `0`, which leaves concurrent operations disabled. With `25`, roughly one quarter of generated cases request two threads to operate on the same successfully created surface. The three modes concurrently set, copy, and remove a property; increment, inspect, and decrement its use count; or create a Mach port, look up the surface, and deallocate the port. The selected mode is saved in the case, so `replay` runs it again, although thread timing can differ. A requested race may not complete if surface creation fails.
 
 ```sh
@@ -58,10 +60,10 @@ python3 scripts/surface-campaign.py --workers 2 --duration 300 \
 ./build/odyssey-surface replay --case runs/IOSurface-race/pending-surface-0.case
 ```
 
-To resume IOSurface fuzzing, use the newer `seeds/iosurface-race-2026-10-08.tar.gz` snapshot. Its 13,298 cases passed structural validation and include concurrent-operation inputs. A read-only audit found zero duplicate nonzero feedback keys and zero filename conflicts; this describes corpus quality, not a vulnerability. The earlier `seeds/iosurface-2026-10-08.tar.gz` with 3,696 cases remains as a baseline. The importer checks the versioned archive against the SHA-256 manifest, skips identical files, and refuses conflicting files.
+To resume IOSurface fuzzing, use the latest `seeds/iosurface-race-safe-2026-10-08.tar.gz` snapshot. Its 17,410 cases passed structural validation and include concurrent-operation inputs. A read-only audit found zero duplicate nonzero feedback keys and zero filename conflicts; this describes corpus quality, not a vulnerability. The earlier 13,298-case race snapshot and 3,696-case baseline remain available. The importer checks the versioned archive against the SHA-256 manifest, skips identical files, and refuses conflicting files.
 
 ```sh
-python3 scripts/import-corpus.py --archive seeds/iosurface-race-2026-10-08.tar.gz \
+python3 scripts/import-corpus.py --archive seeds/iosurface-race-safe-2026-10-08.tar.gz \
   --workdir runs/IOSurface-structured
 ```
 
@@ -69,10 +71,10 @@ Audit a corpus directory or snapshot without changing its cases. The report coun
 
 ```sh
 python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
-  --archive seeds/iosurface-race-2026-10-08.tar.gz
+  --archive seeds/iosurface-race-safe-2026-10-08.tar.gz
 ```
 
-Use the campaign runner to rotate across clients. It maintains a separate corpus for each target; `--cycles 0` runs until stopped. The default target file contains Apple IOKit entry points observed on the dedicated test Mac.
+Use the campaign runner to rotate across clients. It maintains a shared corpus for each target under that target's `corpus/` directory and puts each cycle's marker, pending input, and log in a new `runs/cycle-*` directory. The IOKit binary also accepts `--corpus-dir` when run directly. `--cycles 0` runs until stopped. The default target file contains Apple IOKit entry points observed on the dedicated test Mac.
 
 ```sh
 python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seconds 60 \
@@ -113,7 +115,7 @@ After a reboot, collect reports on the test Mac before starting the next fuzzing
 python3 scripts/collect-panics.py runs/IOHIDSystem-1
 ```
 
-The collector copies `.panic` reports, selected kernel named `.ips` reports, and pending inputs updated since that run began into its `panics/` directory. It identifies exact report duplicates with SHA-256. A manifest with no panic report has status `no_panic_report`. Keep the original if your macOS version uses another report format.
+The collector copies `.panic` reports, selected kernel named `.ips` reports, and pending inputs from that run into its `panics/` directory. Each collection has an immutable manifest under `panics/collections/`; `panics/manifest.json` remains a latest-result copy for older tools. The start and end markers bound the report time window when both are present. A missing end marker leaves the run association uncertain. Exact report duplicates use SHA-256, while triage records each run in which a report was seen. A manifest with no panic report has status `no_panic_report`. Keep the original if your macOS version uses another report format.
 
 Run `python3 scripts/triage-findings.py runs --list` to see grouped findings, or omit `--list` to show only groups not seen before. Previously processed reports are not counted again. When a report lacks enough detail for reliable grouping, only identical original reports are merged.
 
@@ -127,7 +129,7 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
   --duration 5 --iterations 5000000
 ```
 
-`not_reproduced_in_this_run` means no panic was observed in that run. `previously_disclosed_candidate` and `possible_post_fix_regression` also require human review of the kernel report and OS version before any vulnerability claim.
+`not_reproduced_in_this_run` means no panic was observed in that run. A report produces `unverified_panic_candidate`; running a known test path alone does not establish that the report matches that CVE or represents a post-fix regression. Review the kernel report, signature, and OS version before any vulnerability claim.
 
 ## Remote smoke test
 
