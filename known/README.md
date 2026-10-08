@@ -1,7 +1,9 @@
-# 공개 취약점 회귀 입력
+# Previously disclosed issue regressions
 
-이 디렉터리는 Apple이 이미 공개한 취약점의 재현 경로를 신규 결함 탐색과 구분합니다. 회귀 실행 결과에 CVE ID가 적혀 있어도 해당 결함이 재현되었다는 뜻은 아닙니다. 패닉 로그, 영향 버전, 호출 경로를 대조해 사람이 확인해야 합니다.
+**English** · [한국어](README.ko.md) · [日本語](README.ja.md)
 
-현재 포함한 `CVE-2024-44285`는 [Apple의 macOS Sequoia 15.1 보안 공지](https://support.apple.com/en-us/121564)에 IOSurface의 사용 후 해제 문제로 기록되어 있습니다. [공개 연구자의 재현 설명](https://github.com/tomitokics/IOSurface_poc18)에 따르면 macOS에서는 `IOSurfaceRoot` 셀렉터 57에 동시 호출을 보냅니다. 이 프로젝트는 그 경로를 시간과 호출 수가 제한된 별도 실행 파일로 구현했습니다.
+This directory keeps regression inputs for vulnerabilities Apple has already disclosed separate from new leads. A CVE ID in a run result does not mean the vulnerability was reproduced. A person must compare the panic report, affected OS version, and call path.
 
-최신 OS에서 같은 경로가 패닉을 일으킨다면 기존 CVE와 동일한 결함이라고 자동 확정하지 않습니다. 수정 후 재발 가능성을 포함한 검토 후보로 보관합니다. 반복 패닉은 `scripts/triage-findings.py`가 정규화된 패닉 원인과 커널 확장 정보를 사용해 하나의 그룹으로 묶으며, 근거가 약한 로그는 정확히 같은 원본만 합칩니다.
+The currently supported case, `CVE-2024-44285`, is described as an IOSurface use-after-free issue in [Apple's macOS Sequoia 15.1 advisory](https://support.apple.com/en-us/121564). A [public researcher reproducer](https://github.com/tomitokics/IOSurface_poc18) identifies concurrent calls to `IOSurfaceRoot` selector 57 on macOS. This project implements that path in a separate binary with time and call-count limits.
+
+A panic on a newer OS is not automatically attributed to the old CVE. It is retained as a candidate for review, including the possibility of a regression after the fix. `scripts/triage-findings.py` groups repeat panics using a normalized panic cause and kernel extension information. When that evidence is weak, it groups only identical original reports.

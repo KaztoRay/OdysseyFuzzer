@@ -1,0 +1,105 @@
+# OdysseyFuzzer
+
+[English](README.md) · [한국어](README.ko.md) · **日本語**
+
+OdysseyFuzzer は、macOS の XNU カーネルにつながる IOKit ユーザークライアントと公開 IOSurface API をファジングします。汎用ファザーはサービスとオープンタイプを選び、`IOConnectCallMethod` の入力を変異させます。IOSurface ファザーはサーフェスの作成に加え、ロック、プレーンへのアクセス、検索、単一・一括プロパティのシリアライズ、Mach ポートによる共有、使用回数、破棄可能状態の遷移を試します。カーネル内部のコードカバレッジではなく、戻り値と観測できる動作をブラックボックスのフィードバックとして使います。
+
+[BOUNTY.md](BOUNTY.md) に Apple Security Bounty の分類と提出に必要な証拠との関係を、[RESULTS.md](RESULTS.md) に専用テスト Mac での測定結果を記載しています。公開済みの問題の回帰テストと重複処理は [known/README.ja.md](known/README.ja.md) を参照してください。
+
+## ビルドと確認
+
+macOS と Xcode Command Line Tools が必要です。
+
+```sh
+make test
+./build/odyssey-fuzz list --class IOHIDSystem
+./build/odyssey-fuzz scan --class IOHIDSystem --type-max 4
+```
+
+`list` は一致するレジストリサービスを表示します。`scan` はタイプ 0 から指定した最大値まで、実際に開ける組み合わせを `クラス<TAB>オープンタイプ<TAB>レジストリ名` の形式で表示します。スキャン自体もユーザークライアントを開くため、テスト用 Mac で実行してください。
+
+## ファジング
+
+`scan` で見つかった組み合わせから始めます。例:
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class IOHIDSystem --name IOHIDSystem --type 1 \
+  --duration 3600 --workers 2 \
+  --selector-max 256 --max-bytes 1024 --max-scalars 8 \
+  --workdir runs/IOHIDSystem-1
+```
+
+既定の実行時間は 60 秒、ワーカー数は 1 です。`--iterations` で呼び出し回数も制限できます。セレクターや入力の上限を増やすと探索範囲が広がりますが、無効な呼び出しも増えます。まず短時間実行し、得られたフィードバックを見て調整してください。
+
+入力は `workdir/corpus/*.case` に保存され、次回の実行時に読み込まれます。各ケースには発見時の戻りコードと応答サイズも保存されます。旧形式のコーパスも読み込めます。各ワーカーの直前の入力は `pending-N.case` に記録されます。既定の `--checkpoint-every 1` は呼び出しごとにファイルを同期し、カーネルパニック直前の入力を残せる可能性を高めます。64 や 256 にすると処理量は増えますが、パニック時に最後の入力が失われる場合があります。保存した入力の再実行例:
+
+```sh
+./build/odyssey-fuzz replay --class IOHIDSystem --type 1 \
+  --case runs/IOHIDSystem-1/pending-0.case
+```
+
+`pending-N.case` は正常終了後も残ります。このファイルだけではパニックの証拠になりません。パニックレポート、発生時刻、繰り返し再現した結果と照合してください。
+
+IOSurface の構造化された API 経路は次のように試します。明示的な割り当てサイズと、保守的に計算した行・プレーン・オフセットのサイズは、入力ごとにそれぞれ 1 MiB 以下に制限します。実際の IOSurface 割り当てにはシステムのアラインメントや内部メタデータが加わる場合があります。
+
+```sh
+./build/odyssey-surface fuzz --duration 3600 --workdir runs/IOSurface-structured
+./build/odyssey-surface replay --case runs/IOSurface-structured/pending-surface-0.case
+```
+
+複数プロセスで実行するには `python3 scripts/surface-campaign.py --workers 2 --duration 300` を使用します。ワーカーは直前の入力を別々に保持し、コーパスのディレクトリを共有します。起動時には、現在のサイズ制限を満たす旧 IOSurface ケースを一度再実行して作成の成否を記録します。成功したケースは変異元としてより頻繁に選ばれます。新しい制限を超える旧ケースは削除せず、読み飛ばします。
+
+複数のクライアントを巡回するにはキャンペーン実行器を使います。対象ごとに別のコーパスを維持し、`--cycles 0` は停止するまで繰り返します。既定の対象ファイルには、専用テスト Mac で確認した Apple IOKit の入口だけを含めています。
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seconds 60 \
+  --workers 2 --cycles 1
+```
+
+`--selector-file` にセレクター番号を 1 行ずつ指定すると、呼び出しの 90% をその番号に集中し、残りで全範囲を探索します。入力サイズは一般的な構造体の長さを優先します。`profile --class CLASS --type N --selector-max 64` は 1 つのサービスに対する空入力の結果を記録し、各呼び出しの直前にセレクターを表示します。戻りコードの違いだけでセキュリティ上の問題とは判断しません。
+
+停止し得るセレクターを切り分けるには、各呼び出しを別プロセスで実行します。タイムアウトしたプロセスを終了できない場合、実行器は停止し、そのセレクターと PID を記録します。
+
+```sh
+python3 scripts/profile-sweep.py --class IOHIDSystem --name IOHIDSystem \
+  --type 1 --start 0 --end 64 --timeout 2 --output runs/iohid-profile.tsv
+```
+
+## パニックレポートの収集
+
+再起動した場合は、次のファジングを始める前にテスト Mac で収集します。
+
+```sh
+python3 scripts/collect-panics.py runs/IOHIDSystem-1
+```
+
+収集器は、実行開始後の `.panic`、カーネルを示す名前の一部の `.ips`、その実行中に更新された直前の入力を `panics/` にコピーします。完全に同じレポートは SHA-256 で識別します。パニックレポートがない場合、マニフェストの状態は `no_panic_report` です。macOS が別形式を使う場合は原本も保存してください。
+
+`python3 scripts/triage-findings.py runs --list` でグループ化された結果を表示できます。`--list` を省くと初めて見つかったグループだけを表示します。処理済みレポートは再度発見件数に含めません。十分な根拠がないレポートは、別の原因を誤って統合しないよう、原本が完全に同じ場合だけまとめます。
+
+## 公開済みの問題の回帰テスト
+
+`make test` の後、公開資料に記載された IOSurface の並行呼び出し経路を、専用 Mac で回数を制限して試せます。実行ごとに独立した証拠ディレクトリを作成し、パニックの収集と重複分類を自動で行います。
+
+```sh
+python3 scripts/known-regression.py list
+python3 scripts/known-regression.py run --id CVE-2024-44285 \
+  --duration 5 --iterations 5000000
+```
+
+`not_reproduced_in_this_run` は、その実行でパニックを観測しなかったという意味です。`previously_disclosed_candidate` や `possible_post_fix_regression` も脆弱性の確定を意味しません。カーネルレポートと OS バージョンを人が確認する必要があります。
+
+## リモートの簡易テスト
+
+このスクリプトはリポジトリをテスト Mac にコピーし、ビルド、自己検証、サービスのスキャン、10 秒間のファジングを実行します。SSH パスワード認証の場合、最初の接続で入力したパスワードを使い、残りの手順ではその接続を再利用します。
+
+```sh
+./scripts/remote-smoke.sh USER@TEST_MAC IOHIDSystem 1
+```
+
+テスト Mac の `~/OdysseyFuzzer` を使用します。パスワードや秘密鍵をチャットに貼り付けないでください。
+
+## 現在の対象範囲
+
+対象は IOKit ユーザークライアントの同期メソッド呼び出しと公開 IOSurface API です。任意の Mach メッセージ、BSD システムコール、全ドライバーの有効な状態遷移、カーネル内部のカバレッジ計測は含みません。発見数やカバレッジは保証されず、フィードバックの増加だけでは脆弱性を示しません。パニックが発生した場合は再現入力とレポートを保存し、原因を別途分析してください。
