@@ -213,6 +213,7 @@ def internal_details(key: str) -> dict:
         "public_known_status": finding["public_known_status"],
         "security_impact": finding["security_impact"],
         "positive_isolated_replay_cases": finding["positive_isolated_replay_cases"],
+        "positive_standalone_reproducer": finding.get("positive_standalone_reproducer"),
     }
 
 

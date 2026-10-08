@@ -195,3 +195,15 @@
 ## 2026-10-08: 전용 Mac의 일치하는 커널 바이너리로 스택 검토
 
 - 전용 Mac의 `kernel.release.t8112` UUID가 패닉 보고서의 커널 UUID `95D4D299-EB6D-3F85-8B6D-B9F00605F492`와 일치했고, 부팅 KernelCache에서도 같은 커널을 확인했습니다. KernelCache 슬라이드 `0x3ccbc000`을 뺀 뒤 패닉 스레드의 LR #7은 `_lck_mtx_lock+0x86c`에 해당합니다. LR #8이 가리키는 함수의 기계어에는 `unp_lock`과 `uipc_usrreq.c` 참조가 있고, LR #9·#10 부근에도 `xnu/bsd/kern/uipc_usrreq.c`와 `unp_conn` 참조가 있습니다. 아래쪽 시스템 호출 프레임은 fd와 `how` 추출, `file_socket`, `how <= 2` 검사를 보여 줍니다. 일치하는 장비의 바이너리에서 얻은 이 근거는 패닉이 `shutdown(fd, SHUT_RDWR)` 처리 중 반환 전에 발생했다는 해석을 뒷받침합니다. KDK/dSYM이 없어 해당 내부 함수의 정확한 이름, 인과 결함, 악용 가능성은 아직 확정하지 않았습니다. 공개 CVE 또는 제로데이로 판정하지 않습니다.
+
+## 2026-10-08: 공개 이슈와의 중복 검토
+
+- 검토한 [macOS 27 보안 권고](https://support.apple.com/en-us/149035)와 [27.0.1 릴리스 목록](https://support.apple.com/en-us/100100)에서는 현재의 정확한 AF_UNIX 스택과 3단계 입력 순서를 명시한 항목을 확인하지 못했습니다. 27.0.1 목록에는 공개 CVE 항목이 없습니다. 공개 검색에서 찾지 못했다는 사실은 신규성의 증거가 아니며, 공개 문제와의 중복 여부는 미확정입니다.
+- [Apple의 CVE-2024-27815 권고](https://support.apple.com/en-us/120903)와 [공개 원본 PoC](https://github.com/jprx/CVE-2024-27815/blob/main/TURPENTINE.c)를 대조했습니다. 공개 경로는 `SOCK_DGRAM` 소켓에 긴 `sockaddr`로 `bind()`한 뒤 길이 0의 `write()`를 호출하며 `sbconcat_mbufs` 문제를 가리킵니다. 현재 입력은 `SOCK_STREAM`에서 자기 소켓의 `SCM_RIGHTS` 전송, 닫기, 상대 끝점의 `shutdown()` 순서여서 공개 재현 경로가 다릅니다. 이는 동일한 근본 원인을 배제한 판정은 아닙니다.
+- [Project Zero의 CVE-2017-2501 원본 기록](https://project-zero.issues.chromium.org/issues/42450134)과 [Apple의 수정 권고](https://support.apple.com/en-us/103450)도 대조했습니다. 공개된 경로는 macOS 10.12.3에서 여러 스레드가 `unp_externalize`/`recvmsg`와 FD 닫기를 경합시키는 형태인 반면, 이번 단독 재실행은 한 스레드의 `shutdown()` 경로를 가리킵니다. 이 차이만으로 코드 계보상의 관련성을 완전히 배제할 수 없습니다. 현재 사례에 CVE를 부여하거나 제로데이로 단정하지 않습니다.
+
+## 2026-10-08: 퍼저 프레임워크 없이 단독 C 프로그램으로 재현
+
+- `reproducers/unixsock-mutex-panic-20261008/standalone-shutdown.c`를 전용 Mac에서 `xcrun clang -std=c11 -O2 -g -Wall -Wextra -Werror`로 빌드했습니다. 소스 SHA-256은 `0258026d30753c4d42b236c6a3d6697e6cfb0c71b6a42f62bc5a2c1029c60bfa`, 실행 파일 SHA-256은 `10ed5c1131b779ed66e5042933bbd44f9704ae391ac299d6d56d37352647dfa1`입니다. 이 프로그램은 AF_UNIX 스트림 소켓에서 자기 끝점과 `/dev/null`의 `SCM_RIGHTS`를 보내고, 송신 끝점의 비차단 `recvmsg`가 `EAGAIN`인지 확인한 뒤 송신 끝점을 닫고 상대 끝점에 `shutdown(SHUT_RDWR)`를 호출합니다.
+- 일회 실행은 21:56:06 KST에 시작했고, 21:56:08.772408 KST에 같은 뮤텍스 패닉이 발생했습니다. 당시 태스크는 `odyssey-unixsock-standalone-shut`(PID 2031), 프로세스 가동 시간은 2.772636초였습니다. 보고서는 21:56:55 KST에 생성됐고 SHA-256은 `85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f`입니다. 커널 UUID와 패닉 문구가 기존과 같고, 커널 슬라이드 제거 LR 프레임 22개가 열두 번째 보고서와 모두 일치합니다. 원본 증거는 전용 Mac의 `evidence/unixsock-standalone-2026-10-08-2153/`에 보존했고 로컬 증거는 Git에서 제외했습니다. 재부팅 뒤 stdout/stderr 파일은 남지 않았으며 패닉으로 반환 상태도 얻지 못했습니다.
+- 퍼저 프레임워크 없이 별도 C 프로그램으로 같은 패닉을 관찰했습니다. 확정된 보고서 열세 건은 하나의 내부 중복 묶음이며 열세 개의 취약점이 아닙니다. 보안 영향, Apple 바운티 적격성, 공개 문제와의 중복 여부 및 신규성은 미확정입니다.

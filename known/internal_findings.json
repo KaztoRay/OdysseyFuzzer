@@ -23,7 +23,8 @@
       "0725967a5a0ac27e6f6cbbd674465ca28f136244a612971a7bb4d26f0f3340ea",
       "9bd5a187b89c2d6b648b792175887a97d1130f35f396707391b7318914bbacb5",
       "79ec74920a6c1389222d775a843d4e395583c465ad05224978f416ee15ee085a",
-      "45c820e281af5219768c4f3e573856f47cf0093493d3d7363dd2ee041f5b0aec"
+      "45c820e281af5219768c4f3e573856f47cf0093493d3d7363dd2ee041f5b0aec",
+      "85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f"
     ],
     "positive_isolated_replay_cases": [
       {
@@ -46,6 +47,13 @@
         "path": "reproducers/unixsock-mutex-panic-20261008/minimized-3-steps.case",
         "sha256": "49884c66db67524e4468bf9f25c85f3c11df88356592314fdf43689b985a6a39"
       }
-    ]
+    ],
+    "positive_standalone_reproducer": {
+      "source_path": "reproducers/unixsock-mutex-panic-20261008/standalone-shutdown.c",
+      "source_sha256": "0258026d30753c4d42b236c6a3d6697e6cfb0c71b6a42f62bc5a2c1029c60bfa",
+      "tested_binary_sha256": "10ed5c1131b779ed66e5042933bbd44f9704ae391ac299d6d56d37352647dfa1",
+      "panic_report_sha256": "85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f",
+      "result": "isolated_panic_on_dedicated_mac"
+    }
   }
 }

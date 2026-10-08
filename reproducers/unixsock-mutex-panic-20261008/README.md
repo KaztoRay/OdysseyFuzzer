@@ -107,8 +107,8 @@ then use a fresh work directory on hardware that may safely reboot:
   --workdir runs/unixsock-mutex-replay-new
 ```
 
-The gated fuzzing panic and all isolated replay panics belong to one
-internally deduplicated cluster of twelve confirmed reports, not twelve vulnerabilities.
+The gated fuzzing panic, isolated replay panics, and standalone panic belong to one
+internally deduplicated cluster of thirteen confirmed reports, not thirteen vulnerabilities.
 The gated run's last completion marker was for case 96; case 97 was
 acknowledged, and a different next input survived in the remote pending file.
 The gated run alone does not identify its exact trigger. Isolated replays show
@@ -116,3 +116,51 @@ that the original and four smaller inputs can each produce this panic. The
 essential step or steps, root cause, security impact, public duplicate status,
 and novelty remain unconfirmed. This is not labelled as a CVE or a confirmed
 zero-day.
+
+## Standalone C reproducer
+
+[`standalone-shutdown.c`](standalone-shutdown.c) translates the three-step
+input into one C program. It also preserves the fuzzer's nonblocking
+`recvmsg` probe of the sending endpoint, which must return `EAGAIN` before
+that endpoint is closed. The source SHA-256 is
+`0258026d30753c4d42b236c6a3d6697e6cfb0c71b6a42f62bc5a2c1029c60bfa`.
+It was compiled on the dedicated Mac using `xcrun clang -std=c11 -O2 -g
+-Wall -Wextra -Werror`; the tested binary SHA-256 was
+`10ed5c1131b779ed66e5042933bbd44f9704ae391ac299d6d56d37352647dfa1`.
+Build and run it only on a dedicated Mac that may safely reboot:
+
+```sh
+xcrun clang -std=c11 -O2 -g -Wall -Wextra -Werror \
+  reproducers/unixsock-mutex-panic-20261008/standalone-shutdown.c \
+  -o standalone-shutdown
+./standalone-shutdown
+```
+
+The one-shot run began at 21:56:06 KST and caused the same mutex panic at
+21:56:08.772408 KST. The task was `odyssey-unixsock-standalone-shut` (PID
+2031), with process uptime 2.772636 seconds. The report was generated at
+21:56:55 KST and has SHA-256
+`85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f`.
+The kernel UUID and assertion match, and all 22 slide-normalized LR frames
+match report 12. Original evidence is retained on the Mac at
+`evidence/unixsock-standalone-2026-10-08-2153/`; local evidence is excluded
+from Git. The stdout/stderr files did not survive reboot, and the panic
+prevented a return status. This confirms that the fuzzer framework is not
+required to observe the panic. Security impact and exploitability remain
+unconfirmed.
+
+## Public duplicate comparison
+
+As of 2026-10-08, the reviewed [macOS 27 security advisory](https://support.apple.com/en-us/149035)
+and [27.0.1 release list](https://support.apple.com/en-us/100100) do not identify
+this exact stack and input sequence. The published [CVE-2024-27815
+PoC](https://github.com/jprx/CVE-2024-27815/blob/main/TURPENTINE.c) uses a
+datagram socket, long `bind()` address, and zero-length write; the [Apple
+advisory](https://support.apple.com/en-us/120903) describes that kernel issue.
+The [Project Zero CVE-2017-2501 record](https://project-zero.issues.chromium.org/issues/42450134)
+describes a multithreaded `unp_externalize`/`recvmsg` and FD-close race on
+macOS 10.12.3, with an [Apple fix advisory](https://support.apple.com/en-us/103450).
+Both disclosed paths differ from this single-threaded stream-socket
+`SCM_RIGHTS`/close/`shutdown` replay. Search results and path differences do
+not prove novelty or exclude a related underlying defect. Public-known status
+is unconfirmed; no CVE is assigned here.

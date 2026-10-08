@@ -281,6 +281,10 @@ class PanicEvidenceTests(unittest.TestCase):
         self.assertEqual({item["strength"] for item in result["new_findings"]},
                          {"exact_normalized_kernel_stack", "exact_report"})
         self.assertEqual(len(cluster["positive_isolated_replay_cases"]), 5)
+        self.assertEqual(
+            cluster["positive_standalone_reproducer"]["panic_report_sha256"],
+            "85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f"
+        )
 
         # Older triagers stored each address-bearing panic as an exact-byte
         # finding. Reingesting the manifest folds only the three exact-stack
