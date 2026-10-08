@@ -112,7 +112,7 @@ def validate_case(data: bytes) -> None:
     if (magic != CASE_MAGIC or version not in (1, 2) or
             not 1 <= steps <= MAX_STEPS or
             (version == 1 and reserved != 0) or
-            (version == 2 and reserved not in (0, 1))):
+            (version == 2 and reserved not in (0, 1, 3))):
         raise EvidenceError("invalid UNIX-socket case header")
     for index in range(steps):
         if data[24 + index * 8] >= 8:

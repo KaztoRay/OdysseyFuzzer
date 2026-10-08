@@ -93,6 +93,8 @@ AF_UNIX ソケットファザーは、範囲を制限したノンブロッキン
 
 新しい v2 ケースが `SCM_RIGHTS` を送る場合、既定では `/dev/null` のファイルディスクリプターを渡します。`--socket-rights` を指定すると、生成したケース全体で有効なソケット端点を最大 1 つ `SCM_RIGHTS` で渡せます。この選択はケースに保存され、再実行でも適用されます。既存の v1 ケースは従来の再実行動作を維持します。FD の後始末を修正する前の既定 v2 実行は 669 件目で `EMFILE` により停止しました。保存された直前の入力は正常に再実行されました。修正後、同じシードで既定モード 1,000 件を毎秒 2,652.5 件、`--socket-rights` モード 1,000 件を毎秒 2,638.5 件処理しました。両方とも `fd_recovered_total=400` と `fd_recovery_cases=256` を記録し、新しいパニックレポートはありませんでした。
 
+新しい `--socket-rights` ケースは v2 の reserved モード 3 を使います。`sendmsg` が失敗した場合はソケット端点を送る機会を残し、有効な端点権を `sendmsg` が受け付けた場合は別のフィードバックビットを記録します。このビットだけで受信まで確認されたことにはなりません。既存の v2 reserved モード 1 ケースの再実行動作、入力ハッシュ、フィードバックは維持されます。コーパスの取り込みは両方のモードを受け付けます。上記の処理速度はモード 3 導入前の測定値です。
+
 ```sh
 ./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
 ./build/odyssey-unixsock fuzz --duration 60 --socket-rights --workdir runs/unixsock-rights

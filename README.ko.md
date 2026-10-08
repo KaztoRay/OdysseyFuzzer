@@ -95,6 +95,8 @@ AF_UNIX 소켓 퍼저는 크기를 제한한 비차단 스트림·데이터그�
 
 새 v2 사례가 `SCM_RIGHTS`를 보낼 때는 기본적으로 `/dev/null` 파일 디스크립터를 전달합니다. `--socket-rights`를 지정하면 생성 사례 하나에서 살아 있는 소켓 끝점 최대 하나를 `SCM_RIGHTS`로 전달할 수 있습니다. 이 선택은 사례에 기록되어 재실행에도 적용됩니다. 기존 v1 사례는 원래 재실행 동작을 유지합니다. FD 정리 수정 전 기본 v2 실행은 669번째 사례에서 `EMFILE`로 중단됐고, 저장된 직전 입력은 정상 재실행됐습니다. 수정 후 같은 시드로 기본 모드 1,000건을 초당 2,652.5건, `--socket-rights` 모드 1,000건을 초당 2,638.5건 처리했습니다. 두 실행 모두 `fd_recovered_total=400`, `fd_recovery_cases=256`을 기록했고 새 패닉 리포트는 없었습니다.
 
+새 `--socket-rights` 사례는 v2 예약 모드 3을 사용합니다. `sendmsg` 실패 시 소켓 끝점 전달 기회를 유지하고, 살아 있는 끝점의 전달을 `sendmsg`가 수락하면 별도 피드백 비트를 기록합니다. 이 비트만으로 수신까지 확인되지는 않습니다. 기존 v2 예약 모드 1 사례의 재실행 동작, 입력 해시, 피드백은 유지합니다. 코퍼스 가져오기는 두 모드를 모두 허용합니다. 위 처리량 수치는 모드 3 도입 전 측정값입니다.
+
 ```sh
 ./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
 ./build/odyssey-unixsock fuzz --duration 60 --socket-rights --workdir runs/unixsock-rights

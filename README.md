@@ -93,6 +93,8 @@ The AF_UNIX socket fuzzer uses bounded, nonblocking stream and datagram socket p
 
 When new v2 cases send `SCM_RIGHTS`, they pass `/dev/null` file descriptors by default. Add `--socket-rights` to allow at most one live socket endpoint in `SCM_RIGHTS` across a generated case. The case records this choice, so replay uses the saved mode. Existing v1 cases retain their original replay behavior. Before FD cleanup changes, a default v2 run stopped at case 669 with `EMFILE`; its pending case replayed successfully. After the changes, the same seed completed 1,000 default cases at 2,652.5/s and 1,000 `--socket-rights` cases at 2,638.5/s. Each run reported `fd_recovered_total=400` and `fd_recovery_cases=256`, with no new panic report.
 
+New `--socket-rights` cases use v2 reserved mode 3. It retains the endpoint-rights allowance after a failed `sendmsg` and records a distinct feedback bit when `sendmsg` accepts a live endpoint right; that bit does not prove receipt. Existing v2 reserved mode 1 cases keep their prior replay behavior, input hashes, and feedback. The corpus importer accepts both modes. The throughput numbers above predate mode 3 and should not be treated as its benchmark.
+
 ```sh
 ./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
 ./build/odyssey-unixsock fuzz --duration 60 --socket-rights --workdir runs/unixsock-rights

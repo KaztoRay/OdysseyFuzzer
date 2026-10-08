@@ -2,9 +2,10 @@
 """Export and import validated, deterministic UNIX socket corpus snapshots.
 
 The binary layout mirrors unixsock_case_t in src/unixsock.c. Version 1 cases
-retain their original hash and replay semantics; new version 2 cases encode
-safe default versus bounded socket-rights mode in the reserved field. Import
-never calls tarfile.extract(), never overwrites an existing case, and checks
+retain their original hash and replay semantics. Version 2 cases use reserved
+0 for the safe default, 1 for the original socket-rights behavior, and 3 for
+the new socket-send feedback behavior. Import never calls tarfile.extract(),
+never overwrites an existing case, and checks
 the whole archive and destination corpus for conflicts before writing.
 """
 
@@ -36,8 +37,11 @@ SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
 MASK64 = (1 << 64) - 1
 RESULT_OFFSET = 24 + MAX_STEPS * 8
 CASE_SOCKET_RIGHTS = 1
+CASE_SOCKET_SEND_TRAIT = 2
+RIGHTS_SOCKET_SEND_OK = 1 << 31
 VERSION_HASH_TAG = 0x51A7456D43CA2B8E
 MODE_HASH_TAG = 0x71794B757F6F3EA9
+SOCKET_SEND_TRAIT_HASH_TAG = 0x1CE492F6B9537AD0
 
 
 def mix(value: int) -> int:
@@ -60,6 +64,8 @@ def input_hash(data: bytes, step_count: int) -> int:
         key = mix(key ^ VERSION_HASH_TAG)
         if mode & CASE_SOCKET_RIGHTS:
             key = mix(key ^ MODE_HASH_TAG)
+        if mode & CASE_SOCKET_SEND_TRAIT:
+            key = mix(key ^ SOCKET_SEND_TRAIT_HASH_TAG)
     return key or 1
 
 
@@ -72,6 +78,8 @@ def feedback_hash(result: tuple[int, ...], mode: int = 0,
         key = mix(key ^ VERSION_HASH_TAG)
         if mode & CASE_SOCKET_RIGHTS:
             key = mix(key ^ MODE_HASH_TAG)
+        if mode & CASE_SOCKET_SEND_TRAIT:
+            key = mix(key ^ SOCKET_SEND_TRAIT_HASH_TAG)
     return key or 1
 
 
@@ -83,7 +91,9 @@ def validate_case(name: str, data: bytes) -> int:
         raise ValueError(f"invalid case size: {name}")
     magic, version, step_count, reserved, feedback = struct.unpack_from("<4IQ", data)
     valid_mode = ((version == LEGACY_VERSION and reserved == 0) or
-                  (version == VERSION and reserved in (0, CASE_SOCKET_RIGHTS)))
+                  (version == VERSION and reserved in
+                   (0, CASE_SOCKET_RIGHTS,
+                    CASE_SOCKET_RIGHTS | CASE_SOCKET_SEND_TRAIT)))
     if magic != MAGIC or not valid_mode or \
             not 1 <= step_count <= MAX_STEPS or feedback == 0:
         raise ValueError(f"invalid case header: {name}")
@@ -93,9 +103,13 @@ def validate_case(name: str, data: bytes) -> int:
     result = struct.unpack_from("<10I", data, RESULT_OFFSET)
     send_ok, recv_ok, options_ok, lifecycle, recv_flags, rights, \
         poll_bits, errors, transfer_classes, errors_by_action = result
+    allowed_rights = 0x7F
+    if reserved & CASE_SOCKET_SEND_TRAIT:
+        allowed_rights |= RIGHTS_SOCKET_SEND_OK
     if send_ok & ~0x7F7F or recv_ok & ~0x1F1F1F1F or \
             options_ok & ~0x1F1F or lifecycle & ~0x7F or \
-            recv_flags & ~0x7 or rights & ~0x7F or poll_bits & ~0xFF or \
+            recv_flags & ~0x7 or rights & ~allowed_rights or \
+            poll_bits & ~0xFF or \
             errors & ~0xFF or transfer_classes & ~0xFF or \
             errors_by_action & ~0xFFFFFF:
         raise ValueError(f"invalid result bounds: {name}")

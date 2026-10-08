@@ -20,6 +20,11 @@ SPEC = importlib.util.spec_from_file_location("unixsock_corpus", SCRIPT)
 assert SPEC and SPEC.loader
 corpus_tool = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(corpus_tool)
+GATE_SCRIPT = ROOT / "scripts/remote-case-gate.py"
+GATE_SPEC = importlib.util.spec_from_file_location("remote_case_gate", GATE_SCRIPT)
+assert GATE_SPEC and GATE_SPEC.loader
+gate_tool = importlib.util.module_from_spec(GATE_SPEC)
+GATE_SPEC.loader.exec_module(gate_tool)
 
 
 def make_case(steps: list[tuple[int, int, int, int, int]],
@@ -90,6 +95,24 @@ class UnixSocketCorpusTests(unittest.TestCase):
         struct.pack_into("<I", changed, 12, 0)
         with self.assertRaisesRegex(ValueError, "feedback does not match"):
             corpus_tool.validate_case(mode_name, bytes(changed))
+
+    def test_new_socket_send_trait_mode_preserves_old_cases(self) -> None:
+        old_mode = corpus_tool.CASE_SOCKET_RIGHTS
+        new_mode = old_mode | corpus_tool.CASE_SOCKET_SEND_TRAIT
+        old_name, old_data = make_case(self.user_steps, self.user_result,
+                                       mode=old_mode)
+        observed = list(self.user_result)
+        observed[5] |= corpus_tool.RIGHTS_SOCKET_SEND_OK
+        new_name, new_data = make_case(self.user_steps, tuple(observed),
+                                       mode=new_mode)
+        self.assertNotEqual(old_name, new_name)
+        self.assertNotEqual(corpus_tool.validate_case(old_name, old_data),
+                            corpus_tool.validate_case(new_name, new_data))
+        gate_tool.validate_case(new_data)
+        bad_name, bad_data = make_case(self.user_steps, tuple(observed),
+                                       mode=old_mode)
+        with self.assertRaisesRegex(ValueError, "invalid result bounds"):
+            corpus_tool.validate_case(bad_name, bad_data)
 
     def test_legacy_v1_hash_and_mode_validation(self) -> None:
         name, data = make_case(self.user_steps, self.user_result,

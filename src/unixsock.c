@@ -30,8 +30,11 @@
 #define RECV_BYTES 96U
 #define CONTROL_BYTES CMSG_SPACE(6 * sizeof(int))
 #define CASE_SOCKET_RIGHTS 1U
+#define CASE_SOCKET_SEND_TRAIT 2U
+#define RIGHTS_SOCKET_SEND_OK (1U << 31)
 #define VERSION_HASH_TAG UINT64_C(0x51a7456d43ca2b8e)
 #define MODE_HASH_TAG UINT64_C(0x71794b757f6f3ea9)
+#define SOCKET_SEND_TRAIT_HASH_TAG UINT64_C(0x1ce492f6b9537ad0)
 #define CASE_GATE_HEADER_BYTES 20U
 #define CASE_GATE_MAGIC "ODG1"
 
@@ -200,6 +203,8 @@ static uint64_t input_hash(const unixsock_case_t *tc) {
     if (tc->version == CASE_VERSION) {
         h = mix(h ^ VERSION_HASH_TAG);
         if (tc->reserved & CASE_SOCKET_RIGHTS) h = mix(h ^ MODE_HASH_TAG);
+        if (tc->reserved & CASE_SOCKET_SEND_TRAIT)
+            h = mix(h ^ SOCKET_SEND_TRAIT_HASH_TAG);
     }
     return h ? h : 1;
 }
@@ -223,6 +228,8 @@ static uint64_t feedback_hash(const result_t *r, uint32_t version,
     if (version == CASE_VERSION) {
         h = mix(h ^ VERSION_HASH_TAG);
         if (mode & CASE_SOCKET_RIGHTS) h = mix(h ^ MODE_HASH_TAG);
+        if (mode & CASE_SOCKET_SEND_TRAIT)
+            h = mix(h ^ SOCKET_SEND_TRAIT_HASH_TAG);
     }
     return h ? h : 1;
 }
@@ -246,6 +253,8 @@ static size_t feedback_features(const result_t *r, uint32_t version,
             out[i] = mix(out[i] ^ VERSION_HASH_TAG);
             if (mode & CASE_SOCKET_RIGHTS)
                 out[i] = mix(out[i] ^ MODE_HASH_TAG);
+            if (mode & CASE_SOCKET_SEND_TRAIT)
+                out[i] = mix(out[i] ^ SOCKET_SEND_TRAIT_HASH_TAG);
         }
     }
     return sizeof(fields) / sizeof(fields[0]);
@@ -319,7 +328,9 @@ static bool prepare_workdir(const config_t *cfg) {
 static bool valid_case(const unixsock_case_t *tc) {
     if (tc->magic != CASE_MAGIC ||
         !((tc->version == LEGACY_CASE_VERSION && tc->reserved == 0) ||
-          (tc->version == CASE_VERSION && tc->reserved <= CASE_SOCKET_RIGHTS)) ||
+          (tc->version == CASE_VERSION &&
+           (tc->reserved == 0 || tc->reserved == CASE_SOCKET_RIGHTS ||
+            tc->reserved == (CASE_SOCKET_RIGHTS | CASE_SOCKET_SEND_TRAIT)))) ||
         !tc->step_count || tc->step_count > MAX_STEPS) return false;
     for (uint32_t i = 0; i < tc->step_count; i++)
         if (tc->steps[i].action >= ACT_COUNT) return false;
@@ -453,9 +464,11 @@ static bool write_run_marker(const config_t *cfg, const char *name, int status) 
     if (!strcmp(name, "run-start"))
         n = dprintf(fd, "class=UnixSocketPublicAPI\nname=unixsock\ntype=0\n"
                      "started=%lld\nseed=%" PRIu64
-                     "\ncase_version=%u\nsocket_rights=%u\ncase_gate=%u\n",
+                     "\ncase_version=%u\nsocket_rights=%u"
+                     "\nsocket_send_trait=%u\ncase_gate=%u\n",
                     (long long)time(NULL), cfg->seed,
                     CASE_VERSION, cfg->socket_rights ? 1U : 0U,
+                    cfg->socket_rights ? 1U : 0U,
                     cfg->case_gate_stdio ? 1U : 0U);
     else
         n = dprintf(fd, "ended=%lld\nstatus=%d\nfd_checks=%" PRIu64
@@ -671,7 +684,8 @@ static void fill_rights(const resources_t *r, const step_t *s,
 }
 
 static void do_send(resources_t *r, const step_t *s, result_t *out,
-                    bool legacy_case, bool *socket_rights_budget) {
+                    bool legacy_case, bool socket_send_trait,
+                    bool *socket_rights_budget) {
     unsigned target = s->target & 1U;
     uint8_t payload[SEND_BYTES];
     for (size_t i = 0; i < sizeof(payload); i++)
@@ -690,13 +704,17 @@ static void do_send(resources_t *r, const step_t *s, result_t *out,
     struct msghdr msg = {.msg_iov=iov, .msg_iovlen=iov_count};
     unsigned mode = s->option % 7U;
     unsigned count = 1U + (s->value % MAX_RIGHTS);
+    /* Reserved mode 1 preserves its original eager budget behavior for
+       replay. New mode 3 commits the budget only if sendmsg succeeds. */
+    bool trial_budget = *socket_rights_budget;
+    bool *send_budget = socket_send_trait ? &trial_budget : socket_rights_budget;
     if (mode) {
         struct cmsghdr *hdr = (struct cmsghdr *)control.bytes;
         hdr->cmsg_level = SOL_SOCKET;
         hdr->cmsg_type = mode == 6 ? 0x7fff : SCM_RIGHTS;
         hdr->cmsg_len = CMSG_LEN(count * sizeof(int));
         int rights[MAX_RIGHTS + 1U];
-        fill_rights(r, s, count, mode, legacy_case, socket_rights_budget,
+        fill_rights(r, s, count, mode, legacy_case, send_budget,
                     rights);
         memcpy(CMSG_DATA(hdr), rights,
                (count + (mode == 5 && !legacy_case ? 1U : 0U)) * sizeof(int));
@@ -708,6 +726,11 @@ static void do_send(resources_t *r, const step_t *s, result_t *out,
     }
     ssize_t n = sendmsg(r->sock[target], &msg, MSG_DONTWAIT);
     if (n < 0) { record_error(out, ACT_SEND, errno); return; }
+    if (socket_send_trait && *socket_rights_budget && !trial_budget) {
+        *socket_rights_budget = false;
+        /* sendmsg accepted a live endpoint; receipt is not implied. */
+        out->rights |= RIGHTS_SOCKET_SEND_OK;
+    }
     out->send_ok |= 1U << (mode + (r->kind == SOCK_DGRAM ? 8 : 0));
     out->transfer_classes |= 1U << (n == 0 ? 0 : n <= 8 ? 1 : n <= 32 ? 2 : 3);
 }
@@ -838,6 +861,8 @@ static bool execute_case(unixsock_case_t *tc) {
     bool legacy_case = tc->version == LEGACY_CASE_VERSION;
     bool socket_rights_mode = !legacy_case &&
         (tc->reserved & CASE_SOCKET_RIGHTS) != 0;
+    bool socket_send_trait = socket_rights_mode &&
+        (tc->reserved & CASE_SOCKET_SEND_TRAIT) != 0;
     bool socket_rights_possible = legacy_case || socket_rights_mode;
     bool socket_rights_budget = socket_rights_mode;
     for (uint32_t i = 0; i < tc->step_count; i++) {
@@ -845,7 +870,7 @@ static bool execute_case(unixsock_case_t *tc) {
         unsigned target = s->target & 1U;
         switch (s->action) {
         case ACT_SEND:
-            do_send(&r, s, &tc->result, legacy_case,
+            do_send(&r, s, &tc->result, legacy_case, socket_send_trait,
                     &socket_rights_budget);
             break;
         case ACT_RECV: do_recv(&r, s, &tc->result); break;
@@ -942,7 +967,8 @@ static step_t random_step(void) {
 static void fresh_case(unixsock_case_t *tc, bool socket_rights) {
     memset(tc, 0, sizeof(*tc));
     tc->magic = CASE_MAGIC; tc->version = CASE_VERSION;
-    tc->reserved = socket_rights ? CASE_SOCKET_RIGHTS : 0;
+    tc->reserved = socket_rights ?
+        CASE_SOCKET_RIGHTS | CASE_SOCKET_SEND_TRAIT : 0;
     if (rnd(3) == 0) add_step(tc, ACT_RECREATE, 0, rnd(2), 0, 0);
     unsigned sender = rnd(2);
     add_step(tc, ACT_SEND, sender, 1 + rnd(3), 1 + rnd(SEND_BYTES),
@@ -985,7 +1011,8 @@ static void generate_case(unixsock_case_t *tc, bool socket_rights) {
     if (corpus_count && rnd(10) < 7) {
         *tc = *corpus[rnd((uint32_t)corpus_count)];
         tc->version = CASE_VERSION;
-        tc->reserved = socket_rights ? CASE_SOCKET_RIGHTS : 0;
+        tc->reserved = socket_rights ?
+            CASE_SOCKET_RIGHTS | CASE_SOCKET_SEND_TRAIT : 0;
         mutate_case(tc);
     } else fresh_case(tc, socket_rights);
 }
@@ -1137,6 +1164,40 @@ static int selftest(void) {
         legacy.feedback != tc.feedback && legacy.feedback != optin.feedback &&
         save_case(&cfg, &legacy) == SAVE_NEW &&
         save_case(&cfg, &legacy) == SAVE_EXISTS;
+    if (ok) {
+        unixsock_case_t file_right = {.magic=CASE_MAGIC, .version=CASE_VERSION,
+            .reserved=CASE_SOCKET_RIGHTS | CASE_SOCKET_SEND_TRAIT};
+        add_step(&file_right, ACT_SEND, 0, 1, 8, 0);
+        add_step(&file_right, ACT_RECV, 1, 4, 16, 0);
+        unixsock_case_t socket_right = file_right;
+        socket_right.steps[0].value = 33; /* one right: live endpoint 0 */
+        ok = valid_case(&file_right) && valid_case(&socket_right) &&
+            input_hash(&file_right) != input_hash(&socket_right) &&
+            execute_case(&file_right) && execute_case(&socket_right) &&
+            (file_right.result.send_ok & (1U << 1)) &&
+            (socket_right.result.send_ok & (1U << 1)) &&
+            (file_right.result.rights & 0x7fU) ==
+                (socket_right.result.rights & 0x7fU) &&
+            !(file_right.result.rights & RIGHTS_SOCKET_SEND_OK) &&
+            (socket_right.result.rights & RIGHTS_SOCKET_SEND_OK) &&
+            file_right.feedback != socket_right.feedback;
+    }
+    if (ok) {
+        resources_t failed_send;
+        ok = prepare_resources(&failed_send);
+        if (ok) {
+            close(failed_send.sock[0]);
+            failed_send.sock[0] = -1;
+            result_t result = {0};
+            bool budget = true;
+            step_t failed = {.action=ACT_SEND, .target=0, .option=1,
+                             .length=8, .value=1U << 4};
+            do_send(&failed_send, &failed, &result, false, true, &budget);
+            ok = budget && (result.errors & ERR_BADF) &&
+                !(result.rights & RIGHTS_SOCKET_SEND_OK);
+            release_resources(&failed_send);
+        }
+    }
     if (ok) {
         resources_t fake = {.sock={100, 101}, .source_fd=42};
         bool budget = false;
