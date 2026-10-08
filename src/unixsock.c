@@ -1,0 +1,876 @@
+#define _DARWIN_C_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+/* AF_UNIX is local to this process: no path is bound and no network peer is used. */
+#define CASE_MAGIC UINT32_C(0x4f445955)
+#define CASE_VERSION 1U
+#define MAX_STEPS 24U
+#define MAX_CASES 32768U
+#define SEEN_SLOTS 262144U
+#define MAX_RIGHTS 3U
+#define SEND_BYTES 48U
+#define RECV_BYTES 96U
+#define CONTROL_BYTES CMSG_SPACE(6 * sizeof(int))
+
+enum {
+    ACT_SEND, ACT_RECV, ACT_SETOPT, ACT_GETOPT, ACT_SHUTDOWN,
+    ACT_CLOSE, ACT_RECREATE, ACT_POLL, ACT_COUNT
+};
+
+enum {
+    ERR_BADF = 1U << 0, ERR_INVAL = 1U << 1, ERR_AGAIN = 1U << 2,
+    ERR_PIPE = 1U << 3, ERR_NOTCONN = 1U << 4, ERR_NOBUFS = 1U << 5,
+    ERR_ACCESS = 1U << 6, ERR_OTHER = 1U << 7
+};
+
+enum {
+    LIFE_CLOSE_0 = 1U << 0, LIFE_CLOSE_1 = 1U << 1,
+    LIFE_RECREATE_STREAM = 1U << 2, LIFE_RECREATE_DGRAM = 1U << 3,
+    LIFE_SHUT_RD = 1U << 4, LIFE_SHUT_WR = 1U << 5,
+    LIFE_SHUT_RDWR = 1U << 6
+};
+
+typedef struct {
+    uint8_t action, target, option, length;
+    uint32_t value;
+} step_t;
+
+typedef struct {
+    uint32_t send_ok, recv_ok, options_ok, lifecycle, recv_flags;
+    uint32_t rights, poll_bits, errors, transfer_classes, errors_by_action;
+} result_t;
+
+typedef struct {
+    uint32_t magic, version, step_count, reserved;
+    uint64_t feedback;
+    step_t steps[MAX_STEPS];
+    result_t result;
+} unixsock_case_t;
+
+_Static_assert(sizeof(step_t) == 8, "step format changed");
+_Static_assert(sizeof(unixsock_case_t) == 256, "case format changed");
+_Static_assert(CONTROL_BYTES >= CMSG_SPACE(MAX_RIGHTS * sizeof(int)),
+               "ancillary buffer cannot hold the maximum sent rights");
+
+typedef struct {
+    char workdir[PATH_MAX];
+    uint64_t duration, iterations, seed;
+} config_t;
+
+typedef struct {
+    int sock[2];
+    int source_fd;
+    int kind;
+} resources_t;
+
+typedef union {
+    struct cmsghdr align;
+    uint8_t bytes[CONTROL_BYTES];
+} control_t;
+
+static volatile sig_atomic_t stop_requested;
+static uint64_t rng_state;
+static unixsock_case_t *corpus[MAX_CASES];
+static size_t corpus_count;
+static uint64_t input_seen[SEEN_SLOTS];
+static uint64_t feedback_seen[SEEN_SLOTS];
+static uint64_t feature_seen[SEEN_SLOTS];
+
+static void on_signal(int sig) { (void)sig; stop_requested = 1; }
+
+static uint64_t mix(uint64_t x) {
+    x ^= x >> 30; x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27; x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static uint64_t rand64(void) {
+    rng_state += UINT64_C(0x9e3779b97f4a7c15);
+    return mix(rng_state);
+}
+
+static uint32_t rnd(uint32_t n) { return n ? (uint32_t)(rand64() % n) : 0; }
+
+static bool seen_has(const uint64_t *table, uint64_t key) {
+    if (!key) key = 1;
+    size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
+    for (size_t i = 0; i < SEEN_SLOTS; i++) {
+        if (table[slot] == key) return true;
+        if (!table[slot]) return false;
+        slot = (slot + 1) & (SEEN_SLOTS - 1);
+    }
+    return false;
+}
+
+static bool seen_add(uint64_t *table, uint64_t key) {
+    if (!key) key = 1;
+    size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
+    for (size_t i = 0; i < SEEN_SLOTS; i++) {
+        if (table[slot] == key) return false;
+        if (!table[slot]) { table[slot] = key; return true; }
+        slot = (slot + 1) & (SEEN_SLOTS - 1);
+    }
+    return false;
+}
+
+static uint64_t input_hash(const unixsock_case_t *tc) {
+    uint64_t h = mix(tc->step_count);
+    for (uint32_t i = 0; i < tc->step_count; i++) {
+        const step_t *s = &tc->steps[i];
+        uint64_t packed = (uint64_t)s->action | ((uint64_t)s->target << 8) |
+            ((uint64_t)s->option << 16) | ((uint64_t)s->length << 24) |
+            ((uint64_t)s->value << 32);
+        h = mix(h ^ packed);
+    }
+    return h ? h : 1;
+}
+
+static bool same_input(const unixsock_case_t *a, const unixsock_case_t *b) {
+    return a->step_count == b->step_count &&
+        memcmp(a->steps, b->steps, a->step_count * sizeof(step_t)) == 0;
+}
+
+static uint64_t feedback_hash(const result_t *r) {
+    uint64_t h = UINT64_C(0xe51d4bc7f924093a);
+    const uint32_t fields[] = {
+        r->send_ok, r->recv_ok, r->options_ok, r->lifecycle,
+        r->recv_flags, r->rights, r->poll_bits, r->errors,
+        r->transfer_classes, r->errors_by_action
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        h = mix(h ^ fields[i]);
+    return h ? h : 1;
+}
+
+static size_t feedback_features(const result_t *r, uint64_t out[15]) {
+    const uint64_t fields[] = {
+        r->send_ok, r->recv_ok, r->options_ok, r->lifecycle,
+        r->recv_flags, r->rights, r->poll_bits, r->errors,
+        r->transfer_classes, r->errors_by_action,
+        ((uint64_t)r->send_ok << 32) | r->recv_ok,
+        ((uint64_t)r->recv_flags << 32) | r->rights,
+        ((uint64_t)r->lifecycle << 32) | r->errors,
+        ((uint64_t)r->options_ok << 32) | r->poll_bits,
+        ((uint64_t)r->transfer_classes << 32) | r->rights
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        out[i] = mix(mix((uint64_t)i + 1) ^ fields[i]);
+    return sizeof(fields) / sizeof(fields[0]);
+}
+
+static bool has_new_feature(const result_t *r) {
+    uint64_t features[15];
+    size_t count = feedback_features(r, features);
+    for (size_t i = 0; i < count; i++)
+        if (!seen_has(feature_seen, features[i])) return true;
+    return false;
+}
+
+static void mark_features(const result_t *r) {
+    uint64_t features[15];
+    size_t count = feedback_features(r, features);
+    for (size_t i = 0; i < count; i++) seen_add(feature_seen, features[i]);
+}
+
+static bool path_join(char *out, size_t cap, const char *dir, const char *name) {
+    int n = snprintf(out, cap, "%s/%s", dir, name);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static bool make_dir(const char *path) {
+    char tmp[PATH_MAX];
+    size_t len = strlen(path);
+    if (!len || len >= sizeof(tmp)) return false;
+    memcpy(tmp, path, len + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (mkdir(tmp, 0700) && errno != EEXIST) return false;
+        *p = '/';
+    }
+    if (mkdir(tmp, 0700) && errno != EEXIST) return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool prepare_workdir(const config_t *cfg) {
+    char path[PATH_MAX];
+    return make_dir(cfg->workdir) &&
+        path_join(path, sizeof(path), cfg->workdir, "corpus") && make_dir(path);
+}
+
+static bool valid_case(const unixsock_case_t *tc) {
+    if (tc->magic != CASE_MAGIC || tc->version != CASE_VERSION ||
+        !tc->step_count || tc->step_count > MAX_STEPS) return false;
+    for (uint32_t i = 0; i < tc->step_count; i++)
+        if (tc->steps[i].action >= ACT_COUNT) return false;
+    return true;
+}
+
+static bool read_case(const char *path, unixsock_case_t *tc) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    bool ok = fread(tc, 1, sizeof(*tc), f) == sizeof(*tc) && fgetc(f) == EOF;
+    if (fclose(f)) ok = false;
+    return ok && valid_case(tc);
+}
+
+static bool write_all(int fd, const void *data, size_t len) {
+    const uint8_t *p = data;
+    while (len) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n; len -= (size_t)n;
+    }
+    return true;
+}
+
+static int create_pending(const config_t *cfg, char *path, size_t cap) {
+    char name[80];
+    int n = snprintf(name, sizeof(name), "pending-unixsock-%ld.case", (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof(name) ||
+        !path_join(path, cap, cfg->workdir, name)) return -1;
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return -1;
+    int dirfd = open(cfg->workdir, O_RDONLY);
+    bool ok = dirfd >= 0 && fsync(dirfd) == 0;
+    if (dirfd >= 0 && close(dirfd)) ok = false;
+    if (!ok) { close(fd); unlink(path); return -1; }
+    return fd;
+}
+
+static bool write_pending(int fd, const unixsock_case_t *tc) {
+    const uint8_t *p = (const uint8_t *)tc;
+    size_t left = sizeof(*tc);
+    off_t off = 0;
+    while (left) {
+        ssize_t n = pwrite(fd, p, left, off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n; left -= (size_t)n; off += n;
+    }
+    return fsync(fd) == 0;
+}
+
+static bool write_run_marker(const config_t *cfg, const char *name, int status) {
+    char path[PATH_MAX];
+    if (!path_join(path, sizeof(path), cfg->workdir, name)) return false;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return false;
+    int n;
+    if (!strcmp(name, "run-start"))
+        n = dprintf(fd, "class=UnixSocketPublicAPI\nname=unixsock\ntype=0\n"
+                     "started=%lld\nseed=%" PRIu64 "\n",
+                    (long long)time(NULL), cfg->seed);
+    else
+        n = dprintf(fd, "ended=%lld\nstatus=%d\n", (long long)time(NULL), status);
+    bool ok = n > 0 && fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    if (ok) {
+        int dirfd = open(cfg->workdir, O_RDONLY);
+        if (dirfd < 0) ok = false;
+        else { ok = fsync(dirfd) == 0; if (close(dirfd)) ok = false; }
+    }
+    if (!ok) unlink(path);
+    return ok;
+}
+
+typedef enum { SAVE_ERROR = -1, SAVE_EXISTS = 0, SAVE_NEW = 1 } save_status_t;
+
+static save_status_t save_case(const config_t *cfg, const unixsock_case_t *tc) {
+    char dir[PATH_MAX], path[PATH_MAX], temporary[PATH_MAX], name[64];
+    if (!path_join(dir, sizeof(dir), cfg->workdir, "corpus")) return SAVE_ERROR;
+    int n = snprintf(name, sizeof(name), "%016" PRIx64 ".case", input_hash(tc));
+    if (n < 0 || (size_t)n >= sizeof(name) ||
+        !path_join(path, sizeof(path), dir, name) ||
+        !path_join(temporary, sizeof(temporary), dir, ".unixsock-XXXXXX"))
+        return SAVE_ERROR;
+    int fd = mkstemp(temporary);
+    if (fd < 0) return SAVE_ERROR;
+    bool ok = write_all(fd, tc, sizeof(*tc)) && fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    if (!ok) { unlink(temporary); return SAVE_ERROR; }
+    if (link(temporary, path) == 0) {
+        unlink(temporary);
+        int dirfd = open(dir, O_RDONLY);
+        if (dirfd < 0) return SAVE_ERROR;
+        ok = fsync(dirfd) == 0;
+        if (close(dirfd)) ok = false;
+        return ok ? SAVE_NEW : SAVE_ERROR;
+    }
+    int link_error = errno;
+    unlink(temporary);
+    if (link_error != EEXIST) return SAVE_ERROR;
+    unixsock_case_t old;
+    return read_case(path, &old) && same_input(&old, tc) ?
+        SAVE_EXISTS : SAVE_ERROR;
+}
+
+static bool append_case(const unixsock_case_t *tc) {
+    if (corpus_count >= MAX_CASES) return false;
+    unixsock_case_t *copy = malloc(sizeof(*copy));
+    if (!copy) return false;
+    *copy = *tc;
+    corpus[corpus_count++] = copy;
+    return true;
+}
+
+static void load_corpus(const config_t *cfg) {
+    char dirpath[PATH_MAX];
+    if (!path_join(dirpath, sizeof(dirpath), cfg->workdir, "corpus")) return;
+    DIR *dir = opendir(dirpath);
+    if (!dir) return;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) && corpus_count < MAX_CASES) {
+        size_t len = strlen(ent->d_name);
+        if (len < 6 || strcmp(ent->d_name + len - 5, ".case")) continue;
+        char path[PATH_MAX];
+        if (!path_join(path, sizeof(path), dirpath, ent->d_name)) continue;
+        unixsock_case_t tc;
+        if (!read_case(path, &tc) ||
+            tc.feedback != feedback_hash(&tc.result)) continue;
+        uint64_t ih = input_hash(&tc);
+        if (seen_has(input_seen, ih) || seen_has(feedback_seen, tc.feedback)) continue;
+        if (append_case(&tc)) {
+            seen_add(input_seen, ih);
+            seen_add(feedback_seen, tc.feedback);
+            mark_features(&tc.result);
+        }
+    }
+    closedir(dir);
+}
+
+static void release_corpus(void) {
+    for (size_t i = 0; i < corpus_count; i++) free(corpus[i]);
+    corpus_count = 0;
+}
+
+static uint32_t error_bit(int err) {
+    switch (err) {
+    case EBADF: return ERR_BADF;
+    case EINVAL: return ERR_INVAL;
+    case EAGAIN: return ERR_AGAIN;
+    case EPIPE: return ERR_PIPE;
+    case ENOTCONN: return ERR_NOTCONN;
+    case ENOBUFS: return ERR_NOBUFS;
+    case EACCES: case EPERM: return ERR_ACCESS;
+    default: return ERR_OTHER;
+    }
+}
+
+static void record_error(result_t *out, unsigned action, int err) {
+    uint32_t bit = error_bit(err);
+    out->errors |= bit;
+    out->errors_by_action |= 1U << (action * 3 +
+        (bit == ERR_BADF ? 0 : bit == ERR_AGAIN ? 1 : 2));
+}
+
+static bool make_pair(resources_t *r, int kind) {
+    int pair[2];
+    if (socketpair(AF_UNIX, kind, 0, pair)) return false;
+    int one = 1;
+    for (unsigned i = 0; i < 2; i++) {
+        int flags = fcntl(pair[i], F_GETFL);
+        if (flags < 0 || fcntl(pair[i], F_SETFL, flags | O_NONBLOCK) ||
+            setsockopt(pair[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) {
+            close(pair[0]); close(pair[1]); return false;
+        }
+    }
+    r->sock[0] = pair[0]; r->sock[1] = pair[1]; r->kind = kind;
+    return true;
+}
+
+static bool prepare_resources(resources_t *r) {
+    r->sock[0] = r->sock[1] = r->source_fd = -1;
+    r->source_fd = open("/dev/null", O_RDONLY);
+    if (r->source_fd < 0) return false;
+    if (!make_pair(r, SOCK_STREAM)) { close(r->source_fd); return false; }
+    return true;
+}
+
+static void release_resources(resources_t *r) {
+    if (r->sock[0] >= 0) close(r->sock[0]);
+    if (r->sock[1] >= 0) close(r->sock[1]);
+    if (r->source_fd >= 0) close(r->source_fd);
+}
+
+static unsigned option_name(unsigned index) {
+    switch (index % 5) {
+    case 0: return SO_SNDBUF;
+    case 1: return SO_RCVBUF;
+    case 2: return SO_SNDLOWAT;
+    case 3: return SO_RCVLOWAT;
+    default: return SO_LINGER;
+    }
+}
+
+static void do_send(resources_t *r, const step_t *s, result_t *out) {
+    unsigned target = s->target & 1U;
+    uint8_t payload[SEND_BYTES];
+    for (size_t i = 0; i < sizeof(payload); i++)
+        payload[i] = (uint8_t)(s->value + i * 17U);
+    size_t len = s->length % (SEND_BYTES + 1U);
+    unsigned iov_count = 1U + (s->value >> 8) % 3U;
+    struct iovec iov[3];
+    size_t first = iov_count == 1 ? len : len / iov_count;
+    size_t second = iov_count == 2 ? len - first :
+        iov_count == 3 ? (len - first) / 2 : 0;
+    iov[0] = (struct iovec){.iov_base=payload, .iov_len=first};
+    iov[1] = (struct iovec){.iov_base=payload + first, .iov_len=second};
+    iov[2] = (struct iovec){.iov_base=payload + first + second,
+                            .iov_len=len - first - second};
+    control_t control = {0};
+    struct msghdr msg = {.msg_iov=iov, .msg_iovlen=iov_count};
+    unsigned mode = s->option % 7U;
+    unsigned count = 1U + (s->value % MAX_RIGHTS);
+    if (mode) {
+        struct cmsghdr *hdr = (struct cmsghdr *)control.bytes;
+        hdr->cmsg_level = SOL_SOCKET;
+        hdr->cmsg_type = mode == 6 ? 0x7fff : SCM_RIGHTS;
+        hdr->cmsg_len = CMSG_LEN(count * sizeof(int));
+        int rights[MAX_RIGHTS];
+        for (unsigned i = 0; i < count; i++) {
+            unsigned choice = (s->value >> (4 + i * 2)) & 3U;
+            rights[i] = choice == 0 ? r->source_fd : r->sock[choice & 1U];
+            if (rights[i] < 0) rights[i] = r->source_fd;
+        }
+        memcpy(CMSG_DATA(hdr), rights, count * sizeof(int));
+        msg.msg_control = control.bytes;
+        msg.msg_controllen = mode == 3 ? CMSG_LEN(count * sizeof(int)) :
+            CMSG_SPACE(count * sizeof(int));
+        if (mode == 4) msg.msg_controllen = 1;
+        if (mode == 5) hdr->cmsg_len += sizeof(int);
+    }
+    ssize_t n = sendmsg(r->sock[target], &msg, MSG_DONTWAIT);
+    if (n < 0) { record_error(out, ACT_SEND, errno); return; }
+    out->send_ok |= 1U << (mode + (r->kind == SOCK_DGRAM ? 8 : 0));
+    out->transfer_classes |= 1U << (n == 0 ? 0 : n <= 8 ? 1 : n <= 32 ? 2 : 3);
+}
+
+static void do_recv(resources_t *r, const step_t *s, result_t *out) {
+    unsigned target = s->target & 1U;
+    uint8_t payload[RECV_BYTES] = {0};
+    control_t control = {0};
+    struct iovec iov = {.iov_base=payload,
+                        .iov_len=s->length % (RECV_BYTES + 1U)};
+    struct msghdr msg = {.msg_iov=&iov, .msg_iovlen=1};
+    unsigned cap = s->option % 5U;
+    if (cap) {
+        msg.msg_control = control.bytes;
+        msg.msg_controllen = cap == 1 ? sizeof(struct cmsghdr) :
+            cap == 2 ? CMSG_SPACE(sizeof(int)) :
+            cap == 3 ? CMSG_SPACE(3 * sizeof(int)) : sizeof(control.bytes);
+    }
+    size_t control_capacity = msg.msg_controllen;
+    int flags = MSG_DONTWAIT | ((s->value & 1U) ? MSG_PEEK : 0);
+    ssize_t n = recvmsg(r->sock[target], &msg, flags);
+    if (n < 0) { record_error(out, ACT_RECV, errno); return; }
+    out->recv_ok |= 1U << (cap + ((s->value & 1U) ? 8 : 0) +
+                            (r->kind == SOCK_DGRAM ? 16 : 0));
+    if (msg.msg_flags & MSG_CTRUNC) out->recv_flags |= 1U << 0;
+    if (msg.msg_flags & MSG_TRUNC) out->recv_flags |= 1U << 1;
+    if (n == 0) out->recv_flags |= 1U << 2;
+    out->transfer_classes |= 1U << (4 + (n == 0 ? 0 : n <= 8 ? 1 : n <= 32 ? 2 : 3));
+    /* Check every length against the allocated buffer before reading rights.
+       Every received SCM_RIGHTS fd belongs to us and must be closed. */
+    unsigned rights_count = 0;
+    size_t used = msg.msg_controllen < control_capacity ?
+        msg.msg_controllen : control_capacity;
+    for (size_t offset = 0; used - offset >= sizeof(struct cmsghdr);) {
+        struct cmsghdr *hdr = (struct cmsghdr *)(void *)(control.bytes + offset);
+        size_t length = hdr->cmsg_len;
+        if (length < CMSG_LEN(0) || length > used - offset) break;
+        if (hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS) {
+            size_t count = (length - CMSG_LEN(0)) / sizeof(int);
+            for (size_t i = 0; i < count; i++) {
+                int fd;
+                memcpy(&fd, CMSG_DATA(hdr) + i * sizeof(int), sizeof(fd));
+                if (fd >= 0) close(fd);
+                rights_count++;
+            }
+        }
+        size_t advance = CMSG_SPACE(length - CMSG_LEN(0));
+        if (advance > used - offset) break;
+        offset += advance;
+    }
+    out->rights |= 1U << (rights_count > 6 ? 6 : rights_count);
+}
+
+static void do_option(resources_t *r, const step_t *s, result_t *out,
+                      bool set) {
+    unsigned index = s->option % 5U;
+    int fd = r->sock[s->target & 1U];
+    int rc;
+    if (index == 4) {
+        struct linger value = {.l_onoff=(int)(s->value & 1U),
+                               .l_linger=(int)((s->value >> 1) % 3U)};
+        socklen_t len = sizeof(value);
+        rc = set ? setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, len) :
+            getsockopt(fd, SOL_SOCKET, SO_LINGER, &value, &len);
+    } else {
+        int value = (int[]){1, 64, 4096, 65536}[(s->value >> 1) & 3U];
+        socklen_t len = sizeof(value);
+        rc = set ? setsockopt(fd, SOL_SOCKET, (int)option_name(index), &value, len) :
+            getsockopt(fd, SOL_SOCKET, (int)option_name(index), &value, &len);
+    }
+    if (rc) { record_error(out, set ? ACT_SETOPT : ACT_GETOPT, errno); return; }
+    out->options_ok |= 1U << (index + (set ? 0 : 8));
+}
+
+static void do_poll(resources_t *r, const step_t *s, result_t *out) {
+    struct pollfd p = {.fd=r->sock[s->target & 1U],
+                       .events=POLLIN | POLLOUT | POLLHUP};
+    int rc = poll(&p, 1, 0);
+    if (rc < 0) { record_error(out, ACT_POLL, errno); return; }
+    unsigned shift = (s->target & 1U) * 4U;
+    if (p.revents & POLLIN) out->poll_bits |= 1U << shift;
+    if (p.revents & POLLOUT) out->poll_bits |= 1U << (shift + 1);
+    if (p.revents & POLLHUP) out->poll_bits |= 1U << (shift + 2);
+    if (p.revents & (POLLERR | POLLNVAL)) out->poll_bits |= 1U << (shift + 3);
+}
+
+static bool execute_case(unixsock_case_t *tc) {
+    resources_t r;
+    if (!prepare_resources(&r)) return false;
+    memset(&tc->result, 0, sizeof(tc->result));
+    for (uint32_t i = 0; i < tc->step_count; i++) {
+        const step_t *s = &tc->steps[i];
+        unsigned target = s->target & 1U;
+        switch (s->action) {
+        case ACT_SEND: do_send(&r, s, &tc->result); break;
+        case ACT_RECV: do_recv(&r, s, &tc->result); break;
+        case ACT_SETOPT: do_option(&r, s, &tc->result, true); break;
+        case ACT_GETOPT: do_option(&r, s, &tc->result, false); break;
+        case ACT_SHUTDOWN: {
+            unsigned how = s->option % 3U;
+            if (shutdown(r.sock[target], (int)how))
+                record_error(&tc->result, ACT_SHUTDOWN, errno);
+            else tc->result.lifecycle |= LIFE_SHUT_RD << how;
+            break;
+        }
+        case ACT_CLOSE:
+            if (r.sock[target] >= 0) {
+                close(r.sock[target]); r.sock[target] = -1;
+                tc->result.lifecycle |= LIFE_CLOSE_0 << target;
+            } else record_error(&tc->result, ACT_CLOSE, EBADF);
+            break;
+        case ACT_RECREATE:
+            for (unsigned j = 0; j < 2; j++) {
+                if (r.sock[j] >= 0) close(r.sock[j]);
+                r.sock[j] = -1;
+            }
+            if (make_pair(&r, (s->option & 1U) ? SOCK_DGRAM : SOCK_STREAM))
+                tc->result.lifecycle |= (s->option & 1U) ?
+                    LIFE_RECREATE_DGRAM : LIFE_RECREATE_STREAM;
+            else record_error(&tc->result, ACT_RECREATE, errno);
+            break;
+        case ACT_POLL: do_poll(&r, s, &tc->result); break;
+        default: break;
+        }
+    }
+    release_resources(&r);
+    tc->feedback = feedback_hash(&tc->result);
+    return true;
+}
+
+static bool add_step(unixsock_case_t *tc, unsigned action, unsigned target,
+                     unsigned option, unsigned length, uint32_t value) {
+    if (tc->step_count >= MAX_STEPS) return false;
+    tc->steps[tc->step_count++] = (step_t){(uint8_t)action, (uint8_t)target,
+        (uint8_t)option, (uint8_t)length, value};
+    return true;
+}
+
+static step_t random_step(void) {
+    static const uint8_t weighted[] = {
+        ACT_SEND, ACT_SEND, ACT_SEND, ACT_RECV, ACT_RECV, ACT_RECV,
+        ACT_SETOPT, ACT_GETOPT, ACT_SHUTDOWN, ACT_CLOSE, ACT_RECREATE,
+        ACT_POLL
+    };
+    step_t s = {.action=weighted[rnd(sizeof(weighted))],
+                .target=(uint8_t)rnd(2), .option=(uint8_t)rnd(7),
+                .length=(uint8_t)rnd(RECV_BYTES + 1U),
+                .value=(uint32_t)rand64()};
+    if (s.action == ACT_SEND) s.length %= SEND_BYTES + 1U;
+    return s;
+}
+
+static void fresh_case(unixsock_case_t *tc) {
+    memset(tc, 0, sizeof(*tc));
+    tc->magic = CASE_MAGIC; tc->version = CASE_VERSION;
+    if (rnd(3) == 0) add_step(tc, ACT_RECREATE, 0, rnd(2), 0, 0);
+    unsigned sender = rnd(2);
+    add_step(tc, ACT_SEND, sender, 1 + rnd(3), 1 + rnd(SEND_BYTES),
+             (uint32_t)rand64());
+    add_step(tc, ACT_RECV, 1 - sender, 2 + rnd(3), 1 + rnd(RECV_BYTES), 0);
+    unsigned count = 3 + rnd(MAX_STEPS - tc->step_count - 2);
+    for (unsigned i = 0; i < count; i++) {
+        step_t s = random_step();
+        add_step(tc, s.action, s.target, s.option, s.length, s.value);
+    }
+}
+
+static void mutate_case(unixsock_case_t *tc) {
+    unsigned changes = 1 + rnd(4);
+    while (changes--) {
+        unsigned edit = rnd(6);
+        unsigned idx = rnd(tc->step_count);
+        if (edit == 0 && tc->step_count < MAX_STEPS) {
+            memmove(&tc->steps[idx + 1], &tc->steps[idx],
+                    (tc->step_count - idx) * sizeof(step_t));
+            tc->steps[idx] = random_step(); tc->step_count++;
+        } else if (edit == 1 && tc->step_count > 1) {
+            memmove(&tc->steps[idx], &tc->steps[idx + 1],
+                    (tc->step_count - idx - 1) * sizeof(step_t));
+            tc->step_count--;
+            memset(&tc->steps[tc->step_count], 0, sizeof(step_t));
+        } else if (edit == 2) tc->steps[idx] = random_step();
+        else if (edit == 3) tc->steps[idx].option = (uint8_t)rnd(7);
+        else if (edit == 4) tc->steps[idx].target ^= 1U;
+        else {
+            tc->steps[idx].length = (uint8_t)rnd(RECV_BYTES + 1U);
+            tc->steps[idx].value ^= (uint32_t)rand64();
+        }
+    }
+    tc->feedback = 0;
+    memset(&tc->result, 0, sizeof(tc->result));
+}
+
+static void generate_case(unixsock_case_t *tc) {
+    if (corpus_count && rnd(10) < 7) {
+        *tc = *corpus[rnd((uint32_t)corpus_count)];
+        mutate_case(tc);
+    } else fresh_case(tc);
+}
+
+static uint64_t elapsed_ms(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t seconds = (uint64_t)(now.tv_sec - start->tv_sec) * 1000U;
+    int64_t nanos = now.tv_nsec - start->tv_nsec;
+    return nanos < 0 ? seconds - 1000U + (uint64_t)((nanos + 1000000000L) / 1000000L) :
+        seconds + (uint64_t)(nanos / 1000000L);
+}
+
+static bool parse_u64(const char *arg, uint64_t *value) {
+    if (!arg || !*arg || *arg == '-') return false;
+    errno = 0;
+    char *end;
+    unsigned long long n = strtoull(arg, &end, 0);
+    if (errno || *end) return false;
+    *value = (uint64_t)n;
+    return true;
+}
+
+static void print_result(const unixsock_case_t *tc) {
+    const result_t *r = &tc->result;
+    printf("feedback=%016" PRIx64 " send_ok=%08x recv_ok=%08x options_ok=%08x "
+           "lifecycle=%08x recv_flags=%08x rights=%08x poll_bits=%08x "
+           "errors=%08x transfer_classes=%08x errors_by_action=%08x\n",
+           tc->feedback, r->send_ok, r->recv_ok, r->options_ok,
+           r->lifecycle, r->recv_flags, r->rights, r->poll_bits,
+           r->errors, r->transfer_classes, r->errors_by_action);
+}
+
+static void usage(FILE *out) {
+    fprintf(out, "Usage:\n"
+        "  odyssey-unixsock fuzz [--duration SECONDS] [--iterations N] "
+        "[--workdir DIR] [--seed N]\n"
+        "  odyssey-unixsock replay --case FILE [--workdir DIR]\n"
+        "  odyssey-unixsock selftest\n\n"
+        "Defaults: duration 60 seconds, iterations unlimited, "
+        "workdir runs/unixsock.\n"
+        "A pending-unixsock-PID.case is synchronized before each execution.\n");
+}
+
+static int selftest(void) {
+    char path[] = "/tmp/odyssey-unixsock-selftest.XXXXXX";
+    if (!mkdtemp(path)) { perror("mkdtemp"); return 1; }
+    config_t cfg = {0};
+    snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", path);
+    bool ok = prepare_workdir(&cfg);
+    unixsock_case_t tc = {.magic=CASE_MAGIC, .version=CASE_VERSION}, loaded;
+    add_step(&tc, ACT_SEND, 0, 1, 8, 0);
+    add_step(&tc, ACT_RECV, 1, 4, 16, 0);
+    char pending[PATH_MAX] = {0};
+    int pending_fd = ok ? create_pending(&cfg, pending, sizeof(pending)) : -1;
+    if (ok) ok = pending_fd >= 0 && valid_case(&tc) &&
+        write_pending(pending_fd, &tc);
+    if (pending_fd >= 0 && close(pending_fd)) ok = false;
+    if (ok) ok = read_case(pending, &loaded) &&
+        memcmp(&tc, &loaded, sizeof(tc)) == 0;
+    if (ok) ok = execute_case(&tc) && (tc.result.send_ok & (1U << 1)) &&
+        (tc.result.recv_ok & (1U << 4)) && (tc.result.rights & (1U << 1));
+    if (ok) ok = save_case(&cfg, &tc) == SAVE_NEW &&
+        save_case(&cfg, &tc) == SAVE_EXISTS;
+    if (ok) {
+        load_corpus(&cfg);
+        ok = corpus_count == 1 && seen_has(feedback_seen, tc.feedback) &&
+            seen_has(input_seen, input_hash(&tc)) && !has_new_feature(&tc.result);
+    }
+    if (ok) {
+        unixsock_case_t datagram = {.magic=CASE_MAGIC, .version=CASE_VERSION};
+        add_step(&datagram, ACT_RECREATE, 0, 1, 0, 0);
+        add_step(&datagram, ACT_SEND, 1, 2, 24, 1);
+        add_step(&datagram, ACT_RECV, 0, 3, 24, 0);
+        ok = execute_case(&datagram) &&
+            (datagram.result.lifecycle & LIFE_RECREATE_DGRAM) &&
+            datagram.result.send_ok && datagram.result.recv_ok;
+    }
+    print_result(&tc);
+    release_corpus();
+    char corpus_dir[PATH_MAX], case_path[PATH_MAX], name[64];
+    snprintf(name, sizeof(name), "%016" PRIx64 ".case", input_hash(&tc));
+    path_join(corpus_dir, sizeof(corpus_dir), path, "corpus");
+    path_join(case_path, sizeof(case_path), corpus_dir, name);
+    unlink(case_path); unlink(pending); rmdir(corpus_dir); rmdir(path);
+    fprintf(stderr, "unixsock selftest: %s\n", ok ? "ok" : "failed");
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { usage(stderr); return 2; }
+    if (!strcmp(argv[1], "selftest")) return selftest();
+    bool fuzz = !strcmp(argv[1], "fuzz");
+    if (!fuzz && strcmp(argv[1], "replay")) { usage(stderr); return 2; }
+    config_t cfg = {0};
+    snprintf(cfg.workdir, sizeof(cfg.workdir), "runs/unixsock");
+    cfg.duration = fuzz ? 60 : 0;
+    cfg.seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
+    const char *case_path = NULL;
+    bool duration_set = false, iterations_set = false;
+    static const struct option options[] = {
+        {"duration", required_argument, NULL, 'd'},
+        {"iterations", required_argument, NULL, 'i'},
+        {"workdir", required_argument, NULL, 'w'},
+        {"seed", required_argument, NULL, 's'},
+        {"case", required_argument, NULL, 'c'},
+        {"help", no_argument, NULL, 'h'},
+        {NULL, 0, NULL, 0}
+    };
+    optind = 2;
+    int opt;
+    while ((opt = getopt_long(argc, argv, "", options, NULL)) != -1) {
+        uint64_t value;
+        switch (opt) {
+        case 'd':
+            if (!fuzz || !parse_u64(optarg, &value) ||
+                value > UINT64_MAX / UINT64_C(1000)) { usage(stderr); return 2; }
+            cfg.duration = value; duration_set = true; break;
+        case 'i':
+            if (!fuzz || !parse_u64(optarg, &value)) { usage(stderr); return 2; }
+            cfg.iterations = value; iterations_set = true; break;
+        case 's':
+            if (!fuzz || !parse_u64(optarg, &value)) { usage(stderr); return 2; }
+            cfg.seed = value; break;
+        case 'w':
+            if (strlen(optarg) >= sizeof(cfg.workdir) - 128) {
+                fprintf(stderr, "workdir path is too long\n"); return 2;
+            }
+            snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", optarg); break;
+        case 'c': case_path = optarg; break;
+        case 'h': usage(stdout); return 0;
+        default: usage(stderr); return 2;
+        }
+    }
+    if (optind != argc || (fuzz && case_path) || (!fuzz && !case_path)) {
+        usage(stderr); return 2;
+    }
+    if (fuzz && iterations_set && !duration_set) cfg.duration = 0;
+    if (fuzz && !cfg.duration && !cfg.iterations) {
+        fprintf(stderr, "provide a positive duration or iteration limit\n"); return 2;
+    }
+    if (!prepare_workdir(&cfg)) { perror("workdir"); return 1; }
+    signal(SIGPIPE, SIG_IGN);
+    if (!fuzz) {
+        unixsock_case_t tc;
+        if (!read_case(case_path, &tc)) {
+            fprintf(stderr, "invalid case: %s\n", case_path); return 1;
+        }
+        if (!execute_case(&tc)) { perror("unixsock setup"); return 1; }
+        print_result(&tc); return 0;
+    }
+    if (!write_run_marker(&cfg, "run-start", 0)) {
+        fprintf(stderr, "cannot create run-start; use a fresh workdir "
+                        "and copy prior corpus into it if needed\n"); return 1;
+    }
+    struct sigaction sa = {0};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    rng_state = cfg.seed;
+    char pending[PATH_MAX];
+    int pending_fd = create_pending(&cfg, pending, sizeof(pending));
+    if (pending_fd < 0) {
+        perror("pending case"); write_run_marker(&cfg, "run-end", 1); return 1;
+    }
+    load_corpus(&cfg);
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t executions = 0, discoveries = 0, skipped_non_novel = 0;
+    int status = 0;
+    while (!stop_requested && (!cfg.iterations || executions < cfg.iterations) &&
+           (!cfg.duration || elapsed_ms(&start) < cfg.duration * UINT64_C(1000))) {
+        if (corpus_count >= MAX_CASES) {
+            fprintf(stderr, "corpus limit (%u cases) reached; stopping\n", MAX_CASES);
+            status = 2; break;
+        }
+        unixsock_case_t tc;
+        generate_case(&tc);
+        if (!write_pending(pending_fd, &tc)) {
+            perror("pending case"); status = 1; break;
+        }
+        if (!execute_case(&tc)) {
+            perror("unixsock setup"); status = 1; break;
+        }
+        executions++;
+        if (seen_has(feedback_seen, tc.feedback) ||
+            !has_new_feature(&tc.result)) { skipped_non_novel++; continue; }
+        uint64_t ih = input_hash(&tc);
+        if (seen_has(input_seen, ih)) { skipped_non_novel++; continue; }
+        save_status_t saved = save_case(&cfg, &tc);
+        if (saved == SAVE_ERROR) {
+            fprintf(stderr, "could not save corpus case\n"); status = 1; break;
+        }
+        seen_add(feedback_seen, tc.feedback);
+        seen_add(input_seen, ih);
+        mark_features(&tc.result);
+        if (saved == SAVE_NEW) {
+            discoveries++;
+            if (!append_case(&tc)) {
+                fprintf(stderr, "could not retain new corpus case in memory\n");
+                status = 1; break;
+            }
+        }
+    }
+    uint64_t ms = elapsed_ms(&start);
+    printf("executions=%" PRIu64 " discoveries=%" PRIu64
+           " skipped_non_novel=%" PRIu64 " corpus=%zu elapsed_ms=%" PRIu64
+           " calls_per_second=%.1f seed=%" PRIu64 "\n",
+           executions, discoveries, skipped_non_novel, corpus_count, ms,
+           ms ? (double)executions * 1000.0 / (double)ms : 0.0, cfg.seed);
+    if (close(pending_fd)) status = 1;
+    release_corpus();
+    if (!write_run_marker(&cfg, "run-end", status)) {
+        fprintf(stderr, "could not create run-end\n"); status = 1;
+    }
+    return status;
+}

@@ -2,7 +2,7 @@
 
 **English** · [한국어](README.ko.md) · [日本語](README.ja.md)
 
-OdysseyFuzzer exercises IOKit user clients, public IOSurface APIs, kqueue events, and Mach VM calls that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. The kqueue fuzzer mutates bounded event registration and trigger sequences. The Mach VM fuzzer mutates memory mapping operations on its own task. They use return values and observable behavior as black box feedback rather than kernel code coverage.
+OdysseyFuzzer exercises IOKit user clients, public IOSurface APIs, kqueue events, Mach VM calls, and AF_UNIX socket operations that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. The kqueue fuzzer mutates bounded event registration and trigger sequences. The Mach VM fuzzer mutates memory mapping operations on its own task. The UNIX socket fuzzer mutates local socket pair operations, including descriptor passing. They use return values and observable behavior as black box feedback rather than kernel code coverage.
 
 [BOUNTY.md](BOUNTY.md) explains how results relate to Apple Security Bounty categories and evidence requirements. [RESULTS.md](RESULTS.md) records measurements from the dedicated test Mac. [known/README.md](known/README.md) documents disclosed issue regressions and duplicate handling.
 
@@ -74,13 +74,13 @@ python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
   --archive seeds/iosurface-race-safe-2026-10-08.tar.gz
 ```
 
-The separate kqueue fuzzer explores event registration, changes, triggers, and delivery using its own socket pair, temporary file, and user events. It limits each sequence to 24 steps and polls without waiting. It saves only new observable behavior features. Each run needs a fresh work directory; import a snapshot or copy the previous `corpus/` into it to continue learning. A saved `pending-kqueue-<PID>.case` can be replayed with `./build/odyssey-kqueue replay --case PATH --workdir DIR`. Treat an event or error return as an observation, not a vulnerability.
+The separate kqueue fuzzer explores event registration, changes, triggers, and delivery using its own socket pair, temporary file, and user events. It creates a socket pair or temporary file only when a case needs that resource. It limits each sequence to 24 steps and polls without waiting. It saves only new observable behavior features. Each run needs a fresh work directory; import a snapshot or copy the previous `corpus/` into it to continue learning. A saved `pending-kqueue-<PID>.case` can be replayed with `./build/odyssey-kqueue replay --case PATH --workdir DIR`. Treat an event or error return as an observation, not a vulnerability.
 
 ```sh
 ./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-first
 ```
 
-The latest checked kqueue snapshot contains 6,213 distinct feedback cases from the dedicated test Mac after a 300-second run. The earlier 5,929-case and 4,267-case snapshots remain available. The importer validates the archive digest, case format, filenames, and duplicate feedback before writing; repeated imports skip identical cases. Use a new work directory for the next run.
+The latest preserved kqueue snapshot contains 6,213 distinct feedback cases from the dedicated test Mac after a 300-second run. A later 120-second run with lazy resource creation added two cases, bringing its working corpus to 6,215; that later corpus is not the snapshot below. The earlier 5,929-case and 4,267-case snapshots remain available. The importer validates the archive digest, case format, filenames, and duplicate feedback before writing; repeated imports skip identical cases. Use a new work directory for the next run.
 
 ```sh
 python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.tar.gz \
@@ -88,6 +88,22 @@ python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.t
   --workdir runs/kqueue-next
 ./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-next
 ```
+
+The AF_UNIX socket fuzzer uses bounded, nonblocking stream and datagram socket pairs. Its cases combine `sendmsg`/`recvmsg` with `SCM_RIGHTS` descriptor passing, socket options, shutdown and close, pair recreation, and zero-timeout `poll`. Each case is 256 bytes with at most 24 steps. It binds no socket path or network peer. It saves the most recent input as `pending-unixsock-<PID>.case` before execution and retains cases with new observable features. Use a fresh work directory for each fuzz run.
+
+```sh
+./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
+./build/odyssey-unixsock replay --case PATH --workdir runs/unixsock-replay
+```
+
+To resume from a saved UNIX socket corpus archive, `scripts/unixsock-corpus.py` validates 256-byte cases, names, feedback, and conflicts before importing into `workdir/corpus/`. Its `--expected-sha256` option checks a known archive digest. No UNIX socket snapshot is supplied yet.
+
+```sh
+python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
+  --workdir runs/unixsock-next
+```
+
+The remote build, self-test, and eight corpus helper tests passed. The dedicated Mac became unresponsive immediately after the first 1,000-case UNIX socket smoke attempt, so its outcome and any associated panic remain under investigation. Do not treat that attempt as a successful smoke run or as evidence of a vulnerability.
 
 The Mach VM fuzzer explores state transitions on anonymous memory in its own task with `mach_vm_allocate`, `mach_vm_protect`, `mach_vm_inherit`, `mach_vm_remap`, `mach_vm_region`, and `mach_vm_deallocate`. A case has at most 24 steps, eight mapping slots, and 256 pages across active mappings. It saves the most recent input to disk before each execution. Each fuzz run needs a fresh work directory. Replay a saved `pending-machvm-<PID>.case` or a corpus case with a separate work directory. Saved behavior feedback does not establish a vulnerability.
 
@@ -187,4 +203,4 @@ It uses `~/OdysseyFuzzer` on the test Mac. Do not paste passwords or private key
 
 ## Current scope
 
-The fuzzer covers synchronous IOKit user-client calls, public IOSurface APIs, selected kqueue event filters, and bounded Mach VM calls on its own task. It does not cover arbitrary Mach messages, other BSD system calls, every driver's valid state transitions, or kernel code coverage instrumentation. It cannot guarantee discoveries or coverage. More feedback does not by itself mean a security vulnerability. Preserve and analyze the reproducer and report for any panic.
+The fuzzer covers synchronous IOKit user-client calls, public IOSurface APIs, selected kqueue event filters, bounded Mach VM calls on its own task, and bounded AF_UNIX socket pair operations. It does not cover arbitrary Mach messages, other BSD system calls, every driver's valid state transitions, or kernel code coverage instrumentation. It cannot guarantee discoveries or coverage. More feedback does not by itself mean a security vulnerability. Preserve and analyze the reproducer and report for any panic.

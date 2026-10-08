@@ -2,7 +2,7 @@
 
 [English](README.md) · **한국어** · [日本語](README.ja.md)
 
-macOS XNU로 이어지는 IOKit 사용자 클라이언트, IOSurface API, kqueue 이벤트, Mach VM 호출을 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 표면을 만들고 잠금, 평면 접근, 조회, 단건·일괄 속성 직렬화, Mach 포트 공유, 사용 횟수, purge 상태 전이를 시험합니다. kqueue 퍼저는 제한된 이벤트 등록·발생 순서를 변이합니다. Mach VM 퍼저는 자기 프로세스의 메모리 매핑 작업을 변이합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
+macOS XNU로 이어지는 IOKit 사용자 클라이언트, IOSurface API, kqueue 이벤트, Mach VM 호출, AF_UNIX 소켓 작업을 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 표면을 만들고 잠금, 평면 접근, 조회, 단건·일괄 속성 직렬화, Mach 포트 공유, 사용 횟수, purge 상태 전이를 시험합니다. kqueue 퍼저는 제한된 이벤트 등록·발생 순서를 변이합니다. Mach VM 퍼저는 자기 프로세스의 메모리 매핑 작업을 변이합니다. UNIX 소켓 퍼저는 파일 디스크립터 전달을 포함한 로컬 소켓 쌍 작업을 변이합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
 
 Apple Security Bounty의 분류 및 제출 증빙과의 관계는 [BOUNTY.md](BOUNTY.md)에 정리했습니다.
 전용 Mac에서 측정한 실행 결과는 [RESULTS.md](RESULTS.md)에 기록합니다.
@@ -76,13 +76,13 @@ python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
   --archive seeds/iosurface-race-safe-2026-10-08.tar.gz
 ```
 
-별도의 kqueue 퍼저는 자체 소켓 쌍, 임시 파일, 사용자 이벤트를 사용해 이벤트 등록·변경·발생·전달 순서를 탐색합니다. 순서는 최대 24단계이며 기다리지 않고 결과를 조회합니다. 관찰 가능한 새 동작 특징만 저장합니다. 실행마다 새 작업 디렉터리가 필요하며, 스냅샷을 가져오거나 이전 `corpus/`를 복사하면 축적된 입력을 활용할 수 있습니다. 저장된 `pending-kqueue-<PID>.case`는 `./build/odyssey-kqueue replay --case PATH --workdir DIR`로 다시 실행할 수 있습니다. 이벤트나 오류 반환만으로 취약점이라고 판단하지 않습니다.
+별도의 kqueue 퍼저는 자체 소켓 쌍, 임시 파일, 사용자 이벤트를 사용해 이벤트 등록·변경·발생·전달 순서를 탐색합니다. 사례에 필요한 경우에만 소켓 쌍이나 임시 파일을 만듭니다. 순서는 최대 24단계이며 기다리지 않고 결과를 조회합니다. 관찰 가능한 새 동작 특징만 저장합니다. 실행마다 새 작업 디렉터리가 필요하며, 스냅샷을 가져오거나 이전 `corpus/`를 복사하면 축적된 입력을 활용할 수 있습니다. 저장된 `pending-kqueue-<PID>.case`는 `./build/odyssey-kqueue replay --case PATH --workdir DIR`로 다시 실행할 수 있습니다. 이벤트나 오류 반환만으로 취약점이라고 판단하지 않습니다.
 
 ```sh
 ./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-first
 ```
 
-최신 kqueue 스냅샷에는 전용 Mac에서 300초 실행한 뒤 얻은 서로 다른 피드백 사례 6,213개가 있습니다. 이전 5,929개와 4,267개 스냅샷도 보존합니다. 가져오기 도구는 쓰기 전에 압축 파일 해시, 사례 형식, 파일명, 중복 피드백을 확인하며 동일 사례를 다시 가져오면 건너뜁니다. 다음 실행에는 새 작업 디렉터리를 사용하세요.
+최근 보존한 kqueue 스냅샷에는 전용 Mac에서 300초 실행한 뒤 얻은 서로 다른 피드백 사례 6,213개가 있습니다. 이후 자원을 필요할 때만 생성하는 버전의 120초 실행에서 사례 2개가 추가되어 작업 코퍼스가 6,215개가 됐습니다. 아래 스냅샷은 이 후속 코퍼스가 아닙니다. 이전 5,929개와 4,267개 스냅샷도 보존합니다. 가져오기 도구는 쓰기 전에 압축 파일 해시, 사례 형식, 파일명, 중복 피드백을 확인하며 동일 사례를 다시 가져오면 건너뜁니다. 다음 실행에는 새 작업 디렉터리를 사용하세요.
 
 ```sh
 python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.tar.gz \
@@ -90,6 +90,22 @@ python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.t
   --workdir runs/kqueue-next
 ./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-next
 ```
+
+AF_UNIX 소켓 퍼저는 크기를 제한한 비차단 스트림·데이터그램 소켓 쌍을 사용합니다. `SCM_RIGHTS` 파일 디스크립터 전달을 포함한 `sendmsg`/`recvmsg`, 소켓 옵션, 종료·닫기, 소켓 쌍 재생성, 대기 시간이 0인 `poll`을 조합합니다. 사례 하나는 256바이트, 최대 24단계입니다. 소켓 경로나 네트워크 상대를 바인딩하지 않습니다. 매 실행 전에 직전 입력을 `pending-unixsock-<PID>.case`에 저장하고 관찰 가능한 새 특징이 있는 사례를 보관합니다. 퍼징 실행마다 새 작업 디렉터리를 사용하세요.
+
+```sh
+./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
+./build/odyssey-unixsock replay --case PATH --workdir runs/unixsock-replay
+```
+
+저장된 UNIX 소켓 코퍼스 압축 파일에서 재시작하려면 `scripts/unixsock-corpus.py`를 사용합니다. 가져오기 전에 256바이트 사례, 파일명, 피드백, 기존 파일과의 충돌을 검사합니다. `--expected-sha256`으로 알려진 압축 파일 해시도 확인할 수 있습니다. 아직 배포된 UNIX 소켓 스냅샷은 없습니다.
+
+```sh
+python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
+  --workdir runs/unixsock-next
+```
+
+원격 빌드와 자체 검사, 코퍼스 도구의 Python 검사 8개는 통과했습니다. 첫 1,000건 UNIX 소켓 스모크 검사 직후 전용 Mac이 응답하지 않아 해당 검사의 결과와 관련 패닉 여부는 조사 중입니다. 이를 성공한 스모크 검사나 취약점 증거로 해석하지 마세요.
 
 Mach VM 퍼저는 자기 프로세스의 익명 메모리에서 `mach_vm_allocate`, `mach_vm_protect`, `mach_vm_inherit`, `mach_vm_remap`, `mach_vm_region`, `mach_vm_deallocate` 상태 전이를 탐색합니다. 입력 하나는 최대 24단계, 매핑 슬롯 8개, 활성 매핑 전체 256페이지로 제한합니다. 매 실행 전에 직전 입력을 디스크에 저장합니다. 퍼징할 때마다 새 작업 디렉터리가 필요합니다. 저장된 `pending-machvm-<PID>.case`나 코퍼스 사례는 별도의 작업 디렉터리에서 다시 실행하세요. 저장된 동작 피드백만으로 취약점을 입증할 수 없습니다.
 
@@ -189,4 +205,4 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
 
 ## 현재 범위
 
-현재 대상은 IOKit 사용자 클라이언트의 동기 메서드 호출, 공개 IOSurface API, 일부 kqueue 이벤트 필터, 자기 프로세스에 한정된 Mach VM 호출입니다. 임의의 Mach 메시지, 그 밖의 BSD 시스템 콜, 모든 드라이버의 유효 상태 전이, 커널 내부 커버리지 계측은 포함되지 않습니다. 따라서 발견량이나 커버리지를 보장하지 않으며, 피드백 증가가 곧 보안 취약점을 뜻하지도 않습니다. 패닉을 발견하면 재현 입력과 리포트를 보존하고 원인을 따로 분석해야 합니다.
+현재 대상은 IOKit 사용자 클라이언트의 동기 메서드 호출, 공개 IOSurface API, 일부 kqueue 이벤트 필터, 자기 프로세스에 한정된 Mach VM 호출, 제한된 AF_UNIX 소켓 쌍 작업입니다. 임의의 Mach 메시지, 그 밖의 BSD 시스템 콜, 모든 드라이버의 유효 상태 전이, 커널 내부 커버리지 계측은 포함되지 않습니다. 따라서 발견량이나 커버리지를 보장하지 않으며, 피드백 증가가 곧 보안 취약점을 뜻하지도 않습니다. 패닉을 발견하면 재현 입력과 리포트를 보존하고 원인을 따로 분석해야 합니다.
