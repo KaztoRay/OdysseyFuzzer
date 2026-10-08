@@ -77,6 +77,22 @@ def main() -> None:
         pending.append({"path": str(destination), "sha256_prefix": digest,
                         "replay_command": replay})
 
+    known_regression = None
+    known_input = run_dir / "input.bin"
+    if run_info.get("known_issue_id") and known_input.is_file():
+        digest = hashlib.sha256(known_input.read_bytes()).hexdigest()
+        destination = out_dir / f"known-input-{digest[:16]}.bin"
+        if not destination.exists():
+            shutil.copy2(known_input, destination)
+        known_regression = {
+            "id": run_info["known_issue_id"], "input": str(destination),
+            "input_sha256": digest,
+            "replay_command": ["python3", "scripts/known-regression.py", "run", "--id",
+                               run_info["known_issue_id"], "--duration",
+                               run_info.get("duration", "5"), "--iterations",
+                               run_info.get("iterations", "200000")],
+        }
+
     manifest = {
         "collected_at_utc": datetime.now(timezone.utc).isoformat(),
         "validation_status": "unverified_candidate" if copied else "no_panic_report",
@@ -89,6 +105,7 @@ def main() -> None:
         },
         "reports": copied,
         "last_pending_cases": pending,
+        "known_regression": known_regression,
     }
     (out_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

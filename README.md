@@ -4,6 +4,7 @@ macOS XNU로 이어지는 IOKit 사용자 클라이언트와 IOSurface API를 �
 
 Apple Security Bounty의 분류 및 제출 증빙과의 관계는 [BOUNTY.md](BOUNTY.md)에 정리했습니다.
 전용 Mac에서 측정한 실행 결과는 [RESULTS.md](RESULTS.md)에 기록합니다.
+공개 취약점의 회귀 실행과 중복 제거 기준은 [known/README.md](known/README.md)에 정리했습니다.
 
 ## 빌드와 점검
 
@@ -74,6 +75,20 @@ python3 scripts/collect-panics.py runs/IOHIDSystem-1
 ```
 
 최근 실행 시작 이후 생성된 `.panic` 리포트와 이름이 `Kernel-`, `Kernel_`, `panic-`, `panic_`으로 시작하는 `.ips` 리포트, 해당 실행에서 갱신된 각 워커의 마지막 입력을 `runs/IOHIDSystem-1/panics/`에 복사합니다. 리포트는 SHA-256으로 중복을 식별합니다. 패닉 리포트가 없으면 manifest 상태는 `no_panic_report`입니다. 리포트가 다른 형식으로 저장되는 macOS 버전이라면 원본을 별도로 보관하세요.
+
+수집된 리포트의 중복 그룹을 보려면 `python3 scripts/triage-findings.py runs --list`를 실행합니다. 처음 등장한 그룹만 보려면 `--list` 없이 실행합니다. 이미 처리한 원본 로그는 다시 발견으로 세지 않으며, 근거가 부족한 패닉은 다른 원인을 합쳐 버리지 않도록 정확한 원본만 중복 처리합니다.
+
+## 공개 취약점 회귀 실행
+
+`make test` 뒤 전용 Mac에서 공개된 IOSurface 동시 호출 경로를 제한된 횟수로 확인할 수 있습니다. 실행마다 별도의 증거 디렉터리가 생기고 패닉 수집·중복 분류가 자동으로 이어집니다.
+
+```sh
+python3 scripts/known-regression.py list
+python3 scripts/known-regression.py run --id CVE-2024-44285 \
+  --duration 5 --iterations 5000000
+```
+
+결과의 `not_reproduced_in_this_run`은 해당 실행에서 패닉을 관찰하지 못했다는 뜻입니다. `previously_disclosed_candidate`나 `possible_post_fix_regression`도 취약점 확인 판정이 아니며, 커널 로그와 OS 버전을 별도로 확인해야 합니다.
 
 ## 원격 스모크 테스트
 

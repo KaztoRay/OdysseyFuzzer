@@ -1,0 +1,12 @@
+{
+  "CVE-2024-44285": {
+    "component": "IOSurfaceRoot",
+    "classification": "previously_disclosed",
+    "fixed_release": "macOS Sequoia 15.1",
+    "fixed_macos_version": "15.1",
+    "method_on_macos": 57,
+    "advisory": "https://support.apple.com/en-us/121564",
+    "reproducer_reference": "https://github.com/tomitokics/IOSurface_poc18",
+    "description": "Concurrent IOSurfaceRoot method calls against the CoreVideo bridged-key path."
+  }
+}
