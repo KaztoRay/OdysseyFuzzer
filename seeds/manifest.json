@@ -55,6 +55,43 @@
       "source_macos_version": "27.0.1",
       "source_macos_build": "26A434",
       "description": "Expanded kqueue state-machine corpus after durable pending-write throughput optimization on the dedicated test Mac."
+    },
+    {
+      "path": "kqueue-long-2026-10-08.tar.gz",
+      "fuzzer": "kqueue",
+      "sha256": "b75cc5897e577bef474f2f750df981536fb06e5cfe1605ed10eac75c9c5578b0",
+      "case_count": 6213,
+      "case_format_version": 1,
+      "source_kqueue_sha256": "ce2bab24d7dfed5d4ce0a12604efb8c53d4bd009cc3f987a277c175743998526",
+      "source_binary_sha256": "c24ae0d21a5d2f91bdeaa0cc7a30bb97e20228b738e9e43842a328103f3ce10f",
+      "source_macos_version": "27.0.1",
+      "source_macos_build": "26A434",
+      "description": "Deterministic kqueue state-machine corpus after a 300-second run seeded with the 5,929-case snapshot on the dedicated test Mac; no duplicate feedback keys."
+    },
+    {
+      "path": "machvm-v1-limit-2026-10-08.tar.gz",
+      "fuzzer": "machvm",
+      "sha256": "f309c5e1a74b47bc70a3cc1e48a416c9c9e45ede3e85ef6c2555c5bea59229ef",
+      "case_count": 32768,
+      "case_format_version": 1,
+      "source_machvm_sha256": "4e37fcb9a2918908a7ba50aef4a074f5031cb218a3956c422c6fe280cf337044",
+      "source_file": "provenance/machvm-v1-2026-10-08.c",
+      "source_binary_sha256": "162a572fca559fba216cf16b7deed908c9a2611d6e99588c44c169bd5d18414e",
+      "source_macos_version": "27.0.1",
+      "source_macos_build": "26A434",
+      "description": "Validated deterministic Mach VM v1 feedback cases from the dedicated test Mac; a 120-second run stopped early at the 32,768-case corpus limit with no kernel panic reports."
+    },
+    {
+      "path": "machvm-v2-seeded-2026-10-08.tar.gz",
+      "fuzzer": "machvm",
+      "sha256": "c12161829499a32b3355f4291857beae74050f1b5452df25503a5f4b9515b8b7",
+      "case_count": 527,
+      "case_format_version": 2,
+      "source_machvm_sha256": "099e4a2dad830ade124cc094f75ba4e798926f10f5b1fe1adf9dc4ceae85b3f5",
+      "source_binary_sha256": "8e5bed5cfe84b382dfbe6987832bd24716db1692b4f814c369dcfd07c45d1124",
+      "source_macos_version": "27.0.1",
+      "source_macos_build": "26A434",
+      "description": "New deduplicated Mach VM v2 cases from a 120-second run seeded by the separate read-only v1 corpus; no kernel panic reports."
     }
   ]
 }

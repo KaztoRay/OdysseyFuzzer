@@ -2,7 +2,7 @@
 
 **English** · [한국어](README.ko.md) · [日本語](README.ja.md)
 
-OdysseyFuzzer exercises IOKit user clients, public IOSurface APIs, and kqueue events that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. The kqueue fuzzer mutates bounded event registration and trigger sequences. They use return values and observable behavior as black box feedback rather than kernel code coverage.
+OdysseyFuzzer exercises IOKit user clients, public IOSurface APIs, kqueue events, and Mach VM calls that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. The kqueue fuzzer mutates bounded event registration and trigger sequences. The Mach VM fuzzer mutates memory mapping operations on its own task. They use return values and observable behavior as black box feedback rather than kernel code coverage.
 
 [BOUNTY.md](BOUNTY.md) explains how results relate to Apple Security Bounty categories and evidence requirements. [RESULTS.md](RESULTS.md) records measurements from the dedicated test Mac. [known/README.md](known/README.md) documents disclosed issue regressions and duplicate handling.
 
@@ -80,13 +80,42 @@ The separate kqueue fuzzer explores event registration, changes, triggers, and d
 ./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-first
 ```
 
-The latest checked kqueue snapshot contains 5,929 distinct feedback cases from the dedicated test Mac; the earlier 4,267-case snapshot remains available. The importer validates the archive digest, case format, filenames, and duplicate feedback before writing; repeated imports skip identical cases. Use a new work directory for the next run.
+The latest checked kqueue snapshot contains 6,213 distinct feedback cases from the dedicated test Mac after a 300-second run. The earlier 5,929-case and 4,267-case snapshots remain available. The importer validates the archive digest, case format, filenames, and duplicate feedback before writing; repeated imports skip identical cases. Use a new work directory for the next run.
 
 ```sh
-python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-fast-2026-10-08.tar.gz \
-  --expected-sha256 a52e420e36df63d1bb33edf69336b9429c507ac9966296bb398c11b50ab5e6d0 \
+python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.tar.gz \
+  --expected-sha256 b75cc5897e577bef474f2f750df981536fb06e5cfe1605ed10eac75c9c5578b0 \
   --workdir runs/kqueue-next
 ./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-next
+```
+
+The Mach VM fuzzer explores state transitions on anonymous memory in its own task with `mach_vm_allocate`, `mach_vm_protect`, `mach_vm_inherit`, `mach_vm_remap`, `mach_vm_region`, and `mach_vm_deallocate`. A case has at most 24 steps, eight mapping slots, and 256 pages across active mappings. It saves the most recent input to disk before each execution. Each fuzz run needs a fresh work directory. Replay a saved `pending-machvm-<PID>.case` or a corpus case with a separate work directory. Saved behavior feedback does not establish a vulnerability.
+
+```sh
+./build/odyssey-machvm fuzz --duration 60 --workdir runs/machvm-first
+./build/odyssey-machvm replay --case PATH --workdir DIR
+```
+
+To continue with earlier Mach VM cases, `scripts/machvm-corpus.py` validates v1 and v2 cases (256 bytes each), filenames, and duplicate feedback, and supports deterministic import and export. Import the preserved v1 snapshot, then give v2 its corpus as a read-only mutation source with `--seed-corpus`. V2 scans the 32,768 files but retains only representatives of new observable features as seeds in memory; its new results go into the fresh work directory. To create another snapshot, use `python3 scripts/machvm-corpus.py export --corpus DIR --output FILE`.
+
+```sh
+python3 scripts/machvm-corpus.py import \
+  --archive seeds/machvm-v1-limit-2026-10-08.tar.gz \
+  --expected-sha256 f309c5e1a74b47bc70a3cc1e48a416c9c9e45ede3e85ef6c2555c5bea59229ef \
+  --workdir runs/machvm-v1-seeds
+./build/odyssey-machvm fuzz --duration 60 \
+  --seed-corpus runs/machvm-v1-seeds/corpus --workdir runs/machvm-next
+```
+
+The v2 run added 527 distinct behavior cases in `seeds/machvm-v2-seeded-2026-10-08.tar.gz`. To continue learning, import this smaller snapshot into a new work directory and keep the v1 corpus in the separate read-only `--seed-corpus` directory. The loader filters overlapping features; it does not need all 32,768 v1 files in memory. The test run had no kernel panic or validated vulnerability.
+
+```sh
+python3 scripts/machvm-corpus.py import \
+  --archive seeds/machvm-v2-seeded-2026-10-08.tar.gz \
+  --expected-sha256 c12161829499a32b3355f4291857beae74050f1b5452df25503a5f4b9515b8b7 \
+  --workdir runs/machvm-followup
+./build/odyssey-machvm fuzz --duration 60 \
+  --seed-corpus runs/machvm-v1-seeds/corpus --workdir runs/machvm-followup
 ```
 
 Use the campaign runner to rotate across clients. It maintains a shared corpus for each target under that target's `corpus/` directory and puts each cycle's marker, pending input, and log in a new `runs/cycle-*` directory. The IOKit binary also accepts `--corpus-dir` when run directly. `--cycles 0` runs until stopped. The default target file contains Apple IOKit entry points observed on the dedicated test Mac.
@@ -158,4 +187,4 @@ It uses `~/OdysseyFuzzer` on the test Mac. Do not paste passwords or private key
 
 ## Current scope
 
-The fuzzer covers synchronous IOKit user-client calls, public IOSurface APIs, and selected kqueue event filters. It does not cover arbitrary Mach messages, other BSD system calls, every driver's valid state transitions, or kernel code coverage instrumentation. It cannot guarantee discoveries or coverage. More feedback does not by itself mean a security vulnerability. Preserve and analyze the reproducer and report for any panic.
+The fuzzer covers synchronous IOKit user-client calls, public IOSurface APIs, selected kqueue event filters, and bounded Mach VM calls on its own task. It does not cover arbitrary Mach messages, other BSD system calls, every driver's valid state transitions, or kernel code coverage instrumentation. It cannot guarantee discoveries or coverage. More feedback does not by itself mean a security vulnerability. Preserve and analyze the reproducer and report for any panic.

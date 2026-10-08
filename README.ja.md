@@ -2,7 +2,7 @@
 
 [English](README.md) · [한국어](README.ko.md) · **日本語**
 
-OdysseyFuzzer は、macOS の XNU カーネルにつながる IOKit ユーザークライアント、公開 IOSurface API、kqueue イベントをファジングします。汎用ファザーはサービスとオープンタイプを選び、`IOConnectCallMethod` の入力を変異させます。IOSurface ファザーはサーフェスの作成に加え、ロック、プレーンへのアクセス、検索、単一・一括プロパティのシリアライズ、Mach ポートによる共有、使用回数、破棄可能状態の遷移を試します。kqueue ファザーは範囲を制限したイベント登録と発生の順序を変異させます。カーネル内部のコードカバレッジではなく、戻り値と観測できる動作をブラックボックスのフィードバックとして使います。
+OdysseyFuzzer は、macOS の XNU カーネルにつながる IOKit ユーザークライアント、公開 IOSurface API、kqueue イベント、Mach VM 呼び出しをファジングします。汎用ファザーはサービスとオープンタイプを選び、`IOConnectCallMethod` の入力を変異させます。IOSurface ファザーはサーフェスの作成に加え、ロック、プレーンへのアクセス、検索、単一・一括プロパティのシリアライズ、Mach ポートによる共有、使用回数、破棄可能状態の遷移を試します。kqueue ファザーは範囲を制限したイベント登録と発生の順序を変異させます。Mach VM ファザーは自分のタスクのメモリマッピング操作を変異させます。カーネル内部のコードカバレッジではなく、戻り値と観測できる動作をブラックボックスのフィードバックとして使います。
 
 [BOUNTY.md](BOUNTY.md) に Apple Security Bounty の分類と提出に必要な証拠との関係を、[RESULTS.md](RESULTS.md) に専用テスト Mac での測定結果を記載しています。公開済みの問題の回帰テストと重複処理は [known/README.ja.md](known/README.ja.md) を参照してください。
 
@@ -80,13 +80,42 @@ python3 scripts/audit-corpus.py runs/IOSurface-structured/corpus \
 ./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-first
 ```
 
-最新の kqueue スナップショットには、専用 Mac で得た異なるフィードバックのケースが 5,929 件あります。以前の 4,267 件のスナップショットも残しています。取り込みツールは書き込み前にアーカイブのハッシュ、ケース形式、ファイル名、重複フィードバックを検査し、同じケースの再取り込みは読み飛ばします。次の実行には新しい作業ディレクトリを使ってください。
+最新の kqueue スナップショットには、専用 Mac で 300 秒実行した後の異なるフィードバックのケースが 6,213 件あります。以前の 5,929 件と 4,267 件のスナップショットも残しています。取り込みツールは書き込み前にアーカイブのハッシュ、ケース形式、ファイル名、重複フィードバックを検査し、同じケースの再取り込みは読み飛ばします。次の実行には新しい作業ディレクトリを使ってください。
 
 ```sh
-python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-fast-2026-10-08.tar.gz \
-  --expected-sha256 a52e420e36df63d1bb33edf69336b9429c507ac9966296bb398c11b50ab5e6d0 \
+python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.tar.gz \
+  --expected-sha256 b75cc5897e577bef474f2f750df981536fb06e5cfe1605ed10eac75c9c5578b0 \
   --workdir runs/kqueue-next
 ./build/odyssey-kqueue fuzz --duration 60 --workdir runs/kqueue-next
+```
+
+Mach VM ファザーは、自分のタスクの匿名メモリで `mach_vm_allocate`、`mach_vm_protect`、`mach_vm_inherit`、`mach_vm_remap`、`mach_vm_region`、`mach_vm_deallocate` の状態遷移を探索します。1 件の入力は最大 24 ステップ、8 個のマッピングスロット、使用中のマッピング全体で 256 ページに制限します。毎回の実行前に直前の入力をディスクへ保存します。ファジングの実行ごとに新しい作業ディレクトリが必要です。保存された `pending-machvm-<PID>.case` やコーパスのケースは、別の作業ディレクトリで再実行してください。保存された動作フィードバックだけでは脆弱性を証明できません。
+
+```sh
+./build/odyssey-machvm fuzz --duration 60 --workdir runs/machvm-first
+./build/odyssey-machvm replay --case PATH --workdir DIR
+```
+
+以前の Mach VM ケースを活用するには `scripts/machvm-corpus.py` を使います。このツールは v1・v2 のケース（各 256 バイト）の形式、ファイル名、重複フィードバックを検証し、決定的な取り込みと書き出しを提供します。保存済みの v1 スナップショットを取り込み、`--seed-corpus` で v2 の読み取り専用の変異元に指定します。v2 は 32,768 個のファイルを検査しますが、メモリには新しい観測上の特徴を代表するケースだけをシードとして保持し、新しい結果は別の作業ディレクトリに保存します。別のスナップショットは `python3 scripts/machvm-corpus.py export --corpus DIR --output FILE` で作成できます。
+
+```sh
+python3 scripts/machvm-corpus.py import \
+  --archive seeds/machvm-v1-limit-2026-10-08.tar.gz \
+  --expected-sha256 f309c5e1a74b47bc70a3cc1e48a416c9c9e45ede3e85ef6c2555c5bea59229ef \
+  --workdir runs/machvm-v1-seeds
+./build/odyssey-machvm fuzz --duration 60 \
+  --seed-corpus runs/machvm-v1-seeds/corpus --workdir runs/machvm-next
+```
+
+v2 の実行で得た異なる動作のケース 527 件は `seeds/machvm-v2-seeded-2026-10-08.tar.gz` に保存しました。探索を続けるには、この小さなスナップショットを新しい作業ディレクトリに取り込み、v1 コーパスは別の読み取り専用 `--seed-corpus` ディレクトリに置きます。ローダーは重なる観測上の特徴を除くため、v1 の 32,768 ファイルすべてをメモリに保持する必要はありません。このテストではカーネルパニックも検証済みの脆弱性もありませんでした。
+
+```sh
+python3 scripts/machvm-corpus.py import \
+  --archive seeds/machvm-v2-seeded-2026-10-08.tar.gz \
+  --expected-sha256 c12161829499a32b3355f4291857beae74050f1b5452df25503a5f4b9515b8b7 \
+  --workdir runs/machvm-followup
+./build/odyssey-machvm fuzz --duration 60 \
+  --seed-corpus runs/machvm-v1-seeds/corpus --workdir runs/machvm-followup
 ```
 
 複数のクライアントを巡回するにはキャンペーン実行器を使います。対象ごとの `corpus/` を共有し、各サイクルの開始記録、直前の入力、ログを新しい `runs/cycle-*` ディレクトリに保存します。IOKit バイナリを直接使う場合も `--corpus-dir` で共有コーパスを指定できます。`--cycles 0` は停止するまで繰り返します。既定の対象ファイルには、専用テスト Mac で確認した Apple IOKit の入口だけを含めています。
@@ -158,4 +187,4 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
 
 ## 現在の対象範囲
 
-対象は IOKit ユーザークライアントの同期メソッド呼び出し、公開 IOSurface API、一部の kqueue イベントフィルターです。任意の Mach メッセージ、その他の BSD システムコール、全ドライバーの有効な状態遷移、カーネル内部のカバレッジ計測は含みません。発見数やカバレッジは保証されず、フィードバックの増加だけでは脆弱性を示しません。パニックが発生した場合は再現入力とレポートを保存し、原因を別途分析してください。
+対象は IOKit ユーザークライアントの同期メソッド呼び出し、公開 IOSurface API、一部の kqueue イベントフィルター、自分のタスクに限定した Mach VM 呼び出しです。任意の Mach メッセージ、その他の BSD システムコール、全ドライバーの有効な状態遷移、カーネル内部のカバレッジ計測は含みません。発見数やカバレッジは保証されず、フィードバックの増加だけでは脆弱性を示しません。パニックが発生した場合は再現入力とレポートを保存し、原因を別途分析してください。
