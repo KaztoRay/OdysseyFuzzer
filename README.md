@@ -2,13 +2,13 @@
 
 **English** · [한국어](README.ko.md) · [日本語](README.ja.md)
 
-OdysseyFuzzer exercises IOKit user clients, public IOSurface APIs, kqueue events, Mach VM calls, and AF_UNIX socket operations that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. The kqueue fuzzer mutates bounded event registration and trigger sequences. The Mach VM fuzzer mutates memory mapping operations on its own task. The UNIX socket fuzzer mutates local socket pair operations, including descriptor passing. They use return values and observable behavior as black box feedback rather than kernel code coverage.
+OdysseyFuzzer exercises IOKit user clients, public IOSurface APIs, kqueue events, Mach VM calls, Mach port messages, and AF_UNIX socket operations that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. The kqueue fuzzer mutates bounded event registration and trigger sequences. The Mach VM fuzzer mutates memory mapping operations on its own task. The experimental Mach port fuzzer mutates messaging and rights on ports created in its own task. The UNIX socket fuzzer mutates local socket pair operations, including descriptor passing. A separate ImageIO fuzzer targets userland image decoding. These fuzzers use return values and observable behavior as black box feedback rather than code coverage.
 
 [BOUNTY.md](BOUNTY.md) explains how results relate to Apple Security Bounty categories and evidence requirements. [RESULTS.md](RESULTS.md) records measurements from the dedicated test Mac. [known/README.md](known/README.md) documents disclosed issue regressions and duplicate handling.
 
 ## Build and check
 
-Requires macOS and Xcode Command Line Tools.
+Requires macOS and Xcode Command Line Tools. Run builds, checks, replay, and fuzzing on the dedicated test Mac over SSH, not on the local workstation.
 
 ```sh
 make test
@@ -91,8 +91,11 @@ python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.t
 
 The AF_UNIX socket fuzzer uses bounded, nonblocking stream and datagram socket pairs. Its cases combine `sendmsg`/`recvmsg` with `SCM_RIGHTS` descriptor passing, socket options, shutdown and close, pair recreation, and zero-timeout `poll`. Each case is 256 bytes with at most 24 steps. It binds no socket path or network peer. It saves the most recent input as `pending-unixsock-<PID>.case` before execution and retains cases with new observable features. Use a fresh work directory for each fuzz run.
 
+When new v2 cases send `SCM_RIGHTS`, they pass `/dev/null` file descriptors by default. Add `--socket-rights` to allow at most one live socket endpoint in `SCM_RIGHTS` across a generated case. The case records this choice, so replay uses the saved mode. Existing v1 cases retain their original replay behavior. The new v2 mode has not yet been built or tested over SSH because the dedicated Mac is offline.
+
 ```sh
 ./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
+./build/odyssey-unixsock fuzz --duration 60 --socket-rights --workdir runs/unixsock-rights
 ./build/odyssey-unixsock replay --case PATH --workdir runs/unixsock-replay
 ```
 
@@ -104,6 +107,28 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
 ```
 
 The remote build, self-test, and eight corpus helper tests passed. The dedicated Mac became unresponsive immediately after the first 1,000-case UNIX socket smoke attempt, so its outcome and any associated panic remain under investigation. Do not treat that attempt as a successful smoke run or as evidence of a vulnerability.
+
+The experimental Mach port fuzzer exercises a state machine using receive and send rights allocated in its own task. Its steps allocate, insert, deallocate, destroy, and recreate rights; send and receive bounded inline, out-of-line (OOL) memory, or port descriptor messages; set queue limits; and query reference counts. Add `--ool-ports` to a fuzz run to generate OOL port-array messages with at most two task-owned names. This mode has its own opt-in self-test (`selftest --ool-ports`); if the target rejects the array, the test reports that its send and receive path remains unvalidated. Replay follows the mode saved in a case. It uses up to eight port slots and a 256-byte case with at most 24 steps. Send and receive calls have zero timeout, and each case cleans up its ports. It does not address ports in another task. The new v2 descriptor modes have not yet been built or tested over SSH because the dedicated Mac is offline.
+
+Use a fresh work directory for each run. The fuzzer writes `pending-machport-<PID>.case` before executing a case and retains cases with new observable features in `workdir/corpus/`. `--checkpoint-every 1` (the default) synchronizes that pending file before every case; larger values such as 64 or 256 may improve throughput but can lose the last input if a panic interrupts the run. Replay compares stored and new feedback and prints whether they match.
+
+```sh
+./build/odyssey-machport fuzz --duration 60 --workdir runs/machport-first
+./build/odyssey-machport fuzz --duration 60 --checkpoint-every 64 \
+  --seed-corpus runs/machport-first/corpus --workdir runs/machport-next
+./build/odyssey-machport fuzz --duration 60 --ool-ports \
+  --workdir runs/machport-ool-ports
+./build/odyssey-machport replay --case PATH --workdir runs/machport-replay
+```
+
+To resume from a saved snapshot, import it into a new work directory with `scripts/machport-corpus.py`, then pass that directory's `corpus/` as the read-only `--seed-corpus` for the next run. The importer validates both legacy v1 and new v2 256-byte cases, filenames, feedback, and conflicts; `--expected-sha256` can verify a known archive digest. Existing v1 cases retain their original replay behavior and hashes. Export a snapshot with `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz`. No Mach port snapshot is supplied yet.
+
+```sh
+python3 scripts/machport-corpus.py import --archive ARCHIVE.tar.gz \
+  --workdir runs/machport-seeds
+./build/odyssey-machport fuzz --duration 60 \
+  --seed-corpus runs/machport-seeds/corpus --workdir runs/machport-from-archive
+```
 
 The Mach VM fuzzer explores state transitions on anonymous memory in its own task with `mach_vm_allocate`, `mach_vm_protect`, `mach_vm_inherit`, `mach_vm_remap`, `mach_vm_region`, and `mach_vm_deallocate`. A case has at most 24 steps, eight mapping slots, and 256 pages across active mappings. It saves the most recent input to disk before each execution. Each fuzz run needs a fresh work directory. Replay a saved `pending-machvm-<PID>.case` or a corpus case with a separate work directory. Saved behavior feedback does not establish a vulnerability.
 
@@ -152,7 +177,42 @@ The generic IOKit fuzzer also accepts `--success-bias 0-100` (default `0`). When
   --success-bias 50 --duration 300 --workdir runs/AppleM2ScalerCSCDriver-0
 ```
 
-Pass newline separated selector numbers in `--selector-file` to spend 90% of calls on those selectors while still exploring the full range. Input sizes favor common structure lengths. `profile --class CLASS --type N --selector-max 64` records empty-input results for one service and prints each selector before calling it. A return-code difference alone is not a validated security issue.
+### Output content feedback
+
+The generic IOKit fuzzer can opt in to output content feedback for one selector with `--output-feedback-selector N` (where `N` is below `--selector-max`), or for all configured selectors with `--output-feedback-all`. These choices are mutually exclusive. For successful calls with output, it hashes the initialized scalar values and up to `--output-feedback-bytes` returned bytes (default 1024). It confirms a new output against the same input on two fresh user-client connections before saving a separate `corpus/c<hash>.case`. `--output-feedback-limit` caps new output cases globally (default 512), and `--output-feedback-probes` caps confirmation attempts globally (default 4096); either mode is required for these tuning options. All-selector mode also allows at most 128 confirmation probes and 32 retained output cases per selector, including cases loaded from the corpus. Confirmation calls can reduce raw throughput.
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class AppleM2ScalerCSCDriver --name AppleM2ScalerCSCDriver --type 0 \
+  --selector-max 64 --output-feedback-selector 11 \
+  --output-feedback-bytes 1024 --output-feedback-limit 512 \
+  --output-feedback-probes 4096 --duration 60 \
+  --workdir runs/AppleM2ScalerCSCDriver-output
+```
+
+The dedicated test Mac is offline, so this option still awaits remote build and validation. A distinct or confirmed output is an observation, not evidence of a vulnerability.
+
+For all-selector feedback in a campaign, add `--output-feedback-all` to `scripts/campaign.py`; it forwards the option to every target run. This mode does not force any one selector in the input scheduler. Its summary reports `output_mode=all`, the numbers of probed selectors and selectors represented in the output corpus, and both per-selector limits.
+
+### Adaptive selector scheduling
+
+Add `--adaptive-selectors` to the generic IOKit fuzzer to spend more calls on selectors that have produced successful calls or new status or confirmed output feedback. It reads existing corpus results at startup and updates bounded per-selector statistics as it runs. Every fifth final input from each worker selects uniformly across the full configured selector range, so selectors outside a supplied selector file remain in the search. The default selection behavior is unchanged when the flag is absent. The flag is also accepted by `scripts/campaign.py` and forwarded to each target run. This source-only change has not yet been built, benchmarked, or validated on the dedicated Mac.
+
+With `--adaptive-selectors` off, each worker also uses a 64-slot exact-key cache for status feedback already recorded in the shared corpus. Cache hits avoid the shared corpus lock and appear as `status_cache_hits` in the summary. No throughput gain has been measured for this change.
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv \
+  --per-target-seconds 60 --workers 2 --cycles 1 --adaptive-selectors
+```
+
+The separate `--adaptive-targets` campaign option uses the last four completed runs per target to rank recent new feedback per second. With at least five targets and useful history, at least one quarter of each cycle's slots explore targets in rotating order; the remaining slots favor recent feedback. If history is absent, it runs every target once. Each run records its scheduling decision in `selection.json`. This heuristic is based on black box feedback, not kernel coverage, and has no measured throughput or discovery gain yet.
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv \
+  --per-target-seconds 60 --cycles 2 --adaptive-targets --output-feedback-all
+```
+
+Without adaptive scheduling, pass newline separated selector numbers in `--selector-file` to spend 90% of calls on those selectors while still exploring the full range. Input sizes favor common structure lengths. `profile --class CLASS --type N --selector-max 64` records empty-input results for one service and prints each selector before calling it. A return-code difference alone is not a validated security issue.
 
 To isolate a selector that may hang, run each call in its own process. The sweep stops and records the selector and PID if a timed-out process cannot be killed.
 
@@ -166,6 +226,21 @@ The [macOS 26A434 profile snapshot](profiles/macos-26A434/README.md) stores isol
 ```sh
 python3 scripts/summarize-profiles.py profiles/macos-26A434/profile-*.tsv
 ```
+
+### ImageIO userland decoding
+
+`odyssey-imageio` mutates image bytes and exercises ImageIO source creation, properties, thumbnails, and bounded drawing in the fuzzer process. Built-in seeds cover PNG, TIFF, GIF, and JPEG; HEIC is attempted when the host can encode it. Supply additional regular image files of 1–16,384 bytes with repeatable `--seed-file FILE` options. This is a userland parser target; an ImageIO process crash is distinct from a kernel panic.
+
+```sh
+./build/odyssey-imageio fuzz --duration 60 --workdir runs/imageio-001
+./build/odyssey-imageio replay \
+  --case runs/imageio-001/pending-imageio-PID.case \
+  --workdir runs/imageio-replay-001
+python3 scripts/collect-userland-crashes.py runs/imageio-001
+python3 scripts/triage-userland.py runs --list
+```
+
+Replace `PID` with the name actually written in the run directory. Each saved case contains its image bytes, so replay does not need the original seed file. Replay reports `expected_feedback` and `match=yes|no` for a corpus case; a pending case without recorded feedback reports `match=not_recorded`. Use a fresh work directory for each fuzz or replay run; replay chooses a unique directory if none is supplied. Copy a prior corpus into a new fuzz directory to continue from it. At startup, saved image cases are decoded again on the current OS before their feedback is used. The in-memory mutation corpus stays bounded at 2,048 cases while fuzzing continues; the summary reports tracked feedback and any table saturation. Before each decode, the pending case is written, and `--checkpoint-every 1` synchronizes it by default. A larger interval may increase throughput but can lose the last input in a crash. The collector copies matching `odyssey-imageio` `.crash` or `.ips` reports and pending cases from the run's time window into `userland-crashes/reports/` and `userland-crashes/inputs/`, with immutable manifests under `userland-crashes/collections/`. The triage tool groups reports by a supported exception and three stable stack frames, falling back to exact report identity, and retains separate run observations. An incomplete collection produces a nonzero triage exit while preserving copied reports. A pending input and a report in the same time window do not prove that input caused the crash.
 
 ## Collect panic reports
 
@@ -181,19 +256,31 @@ Run `python3 scripts/triage-findings.py runs --list` to see grouped findings, or
 
 ## Previously disclosed issue regressions
 
-After `make test`, a bounded regression can exercise a publicly documented IOSurface concurrent call path on a dedicated Mac. Every invocation gets its own evidence directory and automatically collects and groups any panic reports.
+The catalog in `known/known_issues.json` lists four publicly disclosed paths: an IOSurface concurrent call path (`CVE-2024-44285`), an AF_UNIX datagram path (`CVE-2024-27815`), an AppleKeyStore connection lifetime race (`CVE-2026-20637`), and an AIO/kqueue saved-data information disclosure path (`CVE-2026-84530`). [Apple lists the last issue in the macOS Tahoe 26.7 security update](https://support.apple.com/en-us/149042). `build/known-84530` runs for at most five seconds and prints redacted `candidate|not_observed|unavailable` observations; a candidate is unverified. These bounded probes are not a complete collection of known vulnerabilities. Build and run them only on the dedicated Mac over SSH after it is restored.
 
 ```sh
+make test
 python3 scripts/known-regression.py list
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001
 python3 scripts/known-regression.py run --id CVE-2024-44285 \
   --duration 5 --iterations 5000000
 ```
 
-`not_reproduced_in_this_run` means no panic was observed in that run. A report produces `unverified_panic_candidate`; running a known test path alone does not establish that the report matches that CVE or represents a post-fix regression. Review the kernel report, signature, and OS version before any vulnerability claim.
+If a batch is interrupted, resume it with the same options:
+
+```sh
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001 --resume
+```
+
+`run-all` checks a case's documented architecture and OS range when one exists, skips cases outside it, and writes `summary.json` plus a separate evidence directory and `result.json` for each executed case. Resume preserves the interrupted case as unverified evidence instead of replaying it. The AF_UNIX public reproducer was verified only on x86_64 Sonoma 14.2–14.4, and the AppleKeyStore public test range is arm64 macOS 26.1–26.2; the previously profiled arm64 macOS 27.0.1 Mac would skip both. The [public macOS AIO/kqueue source](https://github.com/vschko/CaseStudies/blob/main/CVE-2026-84530/poc-macos.c) states no verified Mac build or architecture, so the batch skips this redacted oracle. A deliberate single-case attempt requires `--allow-outside-verified-environment`.
+
+`not_reproduced_in_this_run` means no panic report was observed in that run. A report produces `unverified_panic_candidate`; the test path and a report alone do not establish a CVE match or a post-fix regression. For the AIO/kqueue probe, redacted `candidate`, `unavailable`, and `not_observed` map to `unverified_disclosure_candidate`, `oracle_unavailable`, and `not_reproduced_in_this_run` when no panic report is present. None establishes a CVE match. Triage assigns a disclosed CVE only when a reviewed exact panic signature in the catalog matches and the report has a bounded run window. There are no such reviewed signatures in the catalog yet. Generic faults are deduplicated by exact report content; distinctive panic messages require matching kernel extension context before nonidentical reports are grouped. Review the full report, OS version, and reproducer before any vulnerability claim. The batch runner and AF_UNIX, AppleKeyStore, and AIO/kqueue probes await a build and runtime check on the dedicated Mac.
 
 ## Remote smoke test
 
-This script copies the repository to a test Mac, builds and checks it, scans a service, and runs a 10 second fuzz test. With SSH password authentication, the first connection asks for the password and reuses that connection for the remaining steps.
+This script copies the source, scripts, tests, catalog, targets, and seeds to a test Mac. It builds every target, runs the C selftests and Python unit tests, checks that the disclosed-issue catalog loads, scans one IOKit service, then runs bounded IOKit and ImageIO smoke tests. Each fuzz run gets a fresh evidence directory. With SSH password authentication, the first connection asks for the password and reuses that connection for the remaining steps.
 
 ```sh
 ./scripts/remote-smoke.sh USER@TEST_MAC IOHIDSystem 1
@@ -203,4 +290,4 @@ It uses `~/OdysseyFuzzer` on the test Mac. Do not paste passwords or private key
 
 ## Current scope
 
-The fuzzer covers synchronous IOKit user-client calls, public IOSurface APIs, selected kqueue event filters, bounded Mach VM calls on its own task, and bounded AF_UNIX socket pair operations. It does not cover arbitrary Mach messages, other BSD system calls, every driver's valid state transitions, or kernel code coverage instrumentation. It cannot guarantee discoveries or coverage. More feedback does not by itself mean a security vulnerability. Preserve and analyze the reproducer and report for any panic.
+The fuzzer covers synchronous IOKit user-client calls, public IOSurface APIs, selected kqueue event filters, bounded Mach VM calls and Mach port messaging on its own task, and bounded AF_UNIX socket pair operations. It does not cover arbitrary Mach messages or other tasks' ports, other BSD system calls, every driver's valid state transitions, or kernel code coverage instrumentation. It cannot guarantee discoveries or coverage. More feedback does not by itself mean a security vulnerability. Preserve and analyze the reproducer and report for any panic.

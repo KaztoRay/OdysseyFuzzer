@@ -23,6 +23,58 @@ SPEC.loader.exec_module(campaign)
 
 
 class IOKitCampaignTests(unittest.TestCase):
+    def test_adaptive_schedule_uses_recent_novelty_and_rotates_exploration(self) -> None:
+        targets = [(f"Service{index}", 0, f"Name{index}") for index in range(8)]
+        history = {target: [(0, 10.0)] for target in targets}
+        history[targets[-1]] = [(20, 10.0)]
+        schedules = [campaign.adaptive_schedule(targets, history, cycle)
+                     for cycle in range(1, 5)]
+        self.assertTrue(all(len(schedule) == len(targets) for schedule in schedules))
+        self.assertEqual(sum(schedule.count(targets[-1]) for schedule in schedules), 8)
+        explored = {target for schedule in schedules for target in schedule[:2]}
+        self.assertEqual(explored, set(targets))
+        self.assertEqual(campaign.adaptive_schedule(targets,
+                         {target: [] for target in targets}, 1), targets)
+
+    def test_scheduler_ignores_incomplete_runs_and_reads_summary(self) -> None:
+        log = ("other output\nexecutions=100 rate=20.0/s corpus=7 new=4 "
+               "success=80 unsupported=2 errors=0\n")
+        self.assertEqual(campaign.feedback_observation(log, 10), (4, 5.0))
+        self.assertEqual(campaign.feedback_observation(
+            log + "output_mode=all output_corpus=8 output_new=3 "
+            "output_probes=10/4096\n", 10), (4, 5.0))
+        self.assertEqual(campaign.feedback_observation(
+            log.replace("executions=100", "executions=3") +
+            "output_mode=all output_corpus=8 output_new=2\n", 10),
+            (4, 1.0))
+        self.assertIsNone(campaign.feedback_observation(
+            log + "output_mode=all output_new=101\n", 10))
+        self.assertIsNone(campaign.feedback_observation(
+            log + "output_mode=all output_new=9\n", 10))
+        self.assertIsNone(campaign.feedback_observation("fake run completed", 10))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = ("Service", 0, "Name")
+            runs = campaign.run_dir(root, *target) / "runs"
+            complete = runs / "cycle-000001"
+            complete.mkdir(parents=True)
+            (complete / "campaign.log").write_text(log)
+            (complete / "run-end").write_text("status=0\n")
+            incomplete = runs / "cycle-000002"
+            incomplete.mkdir()
+            (incomplete / "campaign.log").write_text(log)
+            newer = runs / "cycle-000003"
+            newer.mkdir()
+            (newer / "campaign.log").write_text(log.replace("new=4", "new=2"))
+            (newer / "run-end").write_text("status=0\n")
+            self.assertEqual(campaign.recent_history(root, [target], 10)[target],
+                             [(4, 5.0), (2, 5.0)])
+            (newer / "campaign.log").write_text(
+                "noise\n" * 30000 + log.replace("new=4", "new=9") +
+                "output_mode=all output_corpus=8 output_new=9\n")
+            self.assertEqual(campaign.recent_history(root, [target], 10)[target],
+                             [(4, 5.0), (9, 5.0)])
+
     def test_cycles_separate_evidence_and_share_corpus(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -41,6 +93,7 @@ with (run / 'run-start').open('x') as marker:
 corpus.mkdir(parents=True, exist_ok=True)
 (corpus / 'shared.case').write_text('shared input')
 (run / 'pending-0.case').write_text('last input')
+(run / 'args.txt').write_text(' '.join(args))
 print('fake run completed')
 """)
             binary.chmod(0o700)
@@ -48,7 +101,8 @@ print('fake run completed')
             targets.write_text("MockService\t0\tMockName\n")
             output = root / "campaign"
             argv = ["campaign.py", "--binary", str(binary), "--targets", str(targets),
-                    "--root", str(output), "--cycles", "2", "--per-target-seconds", "1"]
+                    "--root", str(output), "--cycles", "2", "--per-target-seconds", "1",
+                    "--adaptive-targets", "--output-feedback-all"]
             with mock.patch.object(sys, "argv", argv), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(campaign.main(), 0)
@@ -64,6 +118,8 @@ print('fake run completed')
                 self.assertTrue((run / "run-end").is_file())
                 self.assertTrue((run / "pending-0.case").is_file())
                 self.assertTrue((run / "campaign.log").is_file())
+                self.assertTrue((run / "selection.json").is_file())
+                self.assertIn("--output-feedback-all", (run / "args.txt").read_text())
                 empty_reports = root / "reports"
                 empty_reports.mkdir(exist_ok=True)
                 subprocess.run([sys.executable, str(ROOT / "scripts/collect-panics.py"),

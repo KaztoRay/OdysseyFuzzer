@@ -14,6 +14,10 @@ import subprocess
 import uuid
 
 
+ROOT = Path(__file__).resolve().parent.parent
+KNOWN = json.loads((ROOT / "known/known_issues.json").read_text(encoding="utf-8"))
+
+
 def command_output(*args: str) -> str | None:
     try:
         result = subprocess.run(args, text=True, capture_output=True, timeout=5, check=False)
@@ -178,6 +182,9 @@ def main() -> None:
         elif run_info.get("class") == "MachVMUserAPI":
             replay = ["./build/odyssey-machvm", "replay", "--case", str(destination),
                       "--workdir", str(run_dir)]
+        elif run_info.get("class") == "MachPortUserAPI":
+            replay = ["./build/odyssey-machport", "replay", "--case", str(destination),
+                      "--workdir", str(run_dir)]
         elif run_info.get("class") == "UnixSocketPublicAPI":
             replay = ["./build/odyssey-unixsock", "replay", "--case", str(destination),
                       "--workdir", str(run_dir)]
@@ -192,19 +199,31 @@ def main() -> None:
 
     known_regression = None
     known_input = run_dir / "input.bin"
-    if run_info.get("known_issue_id") and known_input.is_file():
-        contents = known_input.read_bytes()
-        digest = hashlib.sha256(contents).hexdigest()
-        destination = inputs_out / f"known-input-{digest}.bin"
-        save_bytes(destination, contents)
-        known_regression = {
-            "id": run_info["known_issue_id"], "input": str(destination),
-            "input_sha256": digest,
-            "replay_command": ["python3", "scripts/known-regression.py", "run", "--id",
-                               run_info["known_issue_id"], "--duration",
-                               run_info.get("duration", "5"), "--iterations",
-                               run_info.get("iterations", "200000")],
-        }
+    known_id = run_info.get("known_issue_id")
+    if known_id and known_input.is_file():
+        try:
+            before = known_input.stat()
+            if before.st_size > 1024 * 1024:
+                raise ValueError("known input exceeds 1 MiB evidence limit")
+            contents = known_input.read_bytes()
+            after = known_input.stat()
+            if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                raise ValueError("known input changed while being read")
+            digest = hashlib.sha256(contents).hexdigest()
+            destination = inputs_out / f"known-input-{digest}.bin"
+            save_bytes(destination, contents)
+            known_regression = {
+                "id": known_id, "input": str(destination),
+                "input_sha256": digest,
+                "evidence_status": "run_input_only_no_issue_identity",
+            }
+            if KNOWN.get(known_id, {}).get("runner", {}).get("status") == "implemented":
+                known_regression["replay_command"] = [
+                    "python3", "scripts/known-regression.py", "run", "--id",
+                    known_id, "--duration", run_info.get("duration", "5"),
+                    "--iterations", run_info.get("iterations", "200000")]
+        except (OSError, ValueError) as exc:
+            errors.append(f"{known_input}: {exc}")
 
     manifest = {
         "collection_id": collection_id,

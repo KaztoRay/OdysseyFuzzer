@@ -7,6 +7,79 @@
     "method_on_macos": 57,
     "advisory": "https://support.apple.com/en-us/121564",
     "reproducer_reference": "https://github.com/tomitokics/IOSurface_poc18",
-    "description": "Concurrent IOSurfaceRoot method calls against the CoreVideo bridged-key path."
+    "description": "Concurrent IOSurfaceRoot method calls against the CoreVideo bridged-key path.",
+    "panic_component_hints": ["IOSurface"],
+    "panic_signatures": [],
+    "runner": {
+      "status": "implemented",
+      "binary": "build/known-44285",
+      "cli": "bounded_v1",
+      "default_iterations": 200000,
+      "max_iterations": 100000000
+    }
+  },
+  "CVE-2024-27815": {
+    "component": "Kernel / AF_UNIX datagram socket (sbconcat_mbufs)",
+    "classification": "previously_disclosed",
+    "fixed_release": "macOS Sonoma 14.5",
+    "fixed_macos_version": "14.5",
+    "advisory": "https://support.apple.com/en-us/120903",
+    "reproducer_reference": "https://github.com/jprx/CVE-2024-27815/blob/main/TURPENTINE.c",
+    "verified_environment_reference": "https://jprx.io/cve-2024-27815/",
+    "description": "Oversized AF_UNIX datagram bind address with the published sentinel pattern followed by a zero-length write exercises the disclosed syscall path.",
+    "panic_component_hints": ["sbconcat_mbufs", "AF_UNIX"],
+    "panic_signatures": [],
+    "runner": {
+      "status": "implemented",
+      "binary": "build/known-27815",
+      "cli": "bounded_v1",
+      "default_iterations": 1,
+      "max_iterations": 16,
+      "verified_architectures": ["x86_64"],
+      "verified_macos_min": "14.2",
+      "verified_macos_max": "14.4"
+    }
+  },
+  "CVE-2026-20637": {
+    "component": "AppleKeyStore",
+    "classification": "previously_disclosed",
+    "fixed_release": "macOS Tahoe 26.3",
+    "fixed_macos_version": "26.3",
+    "advisory": "https://support.apple.com/en-us/126348",
+    "reproducer_reference": "https://github.com/0xjohnnydev/CVE-2026-20637-AppleSEPKeyStore-UAF/blob/main/poc.m",
+    "verified_environment_reference": "https://github.com/0xjohnnydev/CVE-2026-20637-AppleSEPKeyStore-UAF",
+    "description": "Bounded AppleKeyStore connection open, call, and close race derived from the disclosed use-after-free path.",
+    "panic_component_hints": ["AppleSEPKeyStore"],
+    "panic_signatures": [],
+    "runner": {
+      "status": "implemented",
+      "binary": "build/known-20637",
+      "cli": "bounded_v1",
+      "default_iterations": 64,
+      "max_iterations": 512,
+      "verified_architectures": ["arm64"],
+      "verified_macos_min": "26.1",
+      "verified_macos_max": "26.2"
+    }
+  },
+  "CVE-2026-84530": {
+    "component": "Kernel / AIO kqueue saved event data",
+    "classification": "previously_disclosed",
+    "fixed_release": "macOS Tahoe 26.7",
+    "fixed_macos_version": "26.7",
+    "advisory": "https://support.apple.com/en-us/149042",
+    "reproducer_reference": "https://github.com/vschko/CaseStudies/blob/main/CVE-2026-84530/poc-macos.c",
+    "description": "Bounded, redacted read-only observation of the disclosed AIO kqueue saved-data path. The public macOS source does not document a verified Mac build or architecture; a candidate oracle is not a CVE match.",
+    "panic_component_hints": ["AIO", "kqueue"],
+    "panic_signatures": [],
+    "runner": {
+      "status": "implemented",
+      "binary": "build/known-84530",
+      "cli": "bounded_v1",
+      "oracle": "redacted_candidate_v1",
+      "default_iterations": 1,
+      "max_iterations": 4,
+      "max_duration_seconds": 5
+    }
   }
 }

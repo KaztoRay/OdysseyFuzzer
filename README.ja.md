@@ -2,13 +2,13 @@
 
 [English](README.md) · [한국어](README.ko.md) · **日本語**
 
-OdysseyFuzzer は、macOS の XNU カーネルにつながる IOKit ユーザークライアント、公開 IOSurface API、kqueue イベント、Mach VM 呼び出し、AF_UNIX ソケット操作をファジングします。汎用ファザーはサービスとオープンタイプを選び、`IOConnectCallMethod` の入力を変異させます。IOSurface ファザーはサーフェスの作成に加え、ロック、プレーンへのアクセス、検索、単一・一括プロパティのシリアライズ、Mach ポートによる共有、使用回数、破棄可能状態の遷移を試します。kqueue ファザーは範囲を制限したイベント登録と発生の順序を変異させます。Mach VM ファザーは自分のタスクのメモリマッピング操作を変異させます。UNIX ソケットファザーはファイルディスクリプターの受け渡しを含むローカルのソケットペア操作を変異させます。カーネル内部のコードカバレッジではなく、戻り値と観測できる動作をブラックボックスのフィードバックとして使います。
+OdysseyFuzzer は、macOS の XNU カーネルにつながる IOKit ユーザークライアント、公開 IOSurface API、kqueue イベント、Mach VM 呼び出し、Mach ポートメッセージ、AF_UNIX ソケット操作をファジングします。汎用ファザーはサービスとオープンタイプを選び、`IOConnectCallMethod` の入力を変異させます。IOSurface ファザーはサーフェスの作成に加え、ロック、プレーンへのアクセス、検索、単一・一括プロパティのシリアライズ、Mach ポートによる共有、使用回数、破棄可能状態の遷移を試します。kqueue ファザーは範囲を制限したイベント登録と発生の順序を変異させます。Mach VM ファザーは自分のタスクのメモリマッピング操作を変異させます。実験段階の Mach ポートファザーは、自分のタスクで作成したポートのメッセージと権限を変異させます。UNIX ソケットファザーはファイルディスクリプターの受け渡しを含むローカルのソケットペア操作を変異させます。別の ImageIO ファザーはユーザー空間の画像デコードを対象にします。コードカバレッジではなく、戻り値と観測できる動作をブラックボックスのフィードバックとして使います。
 
 [BOUNTY.md](BOUNTY.md) に Apple Security Bounty の分類と提出に必要な証拠との関係を、[RESULTS.md](RESULTS.md) に専用テスト Mac での測定結果を記載しています。公開済みの問題の回帰テストと重複処理は [known/README.ja.md](known/README.ja.md) を参照してください。
 
 ## ビルドと確認
 
-macOS と Xcode Command Line Tools が必要です。
+macOS と Xcode Command Line Tools が必要です。ビルド、検査、再実行、ファジングはローカル PC ではなく、専用テスト Mac に SSH で接続して実行してください。
 
 ```sh
 make test
@@ -91,8 +91,11 @@ python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.t
 
 AF_UNIX ソケットファザーは、範囲を制限したノンブロッキングのストリーム・データグラムのソケットペアを使います。`SCM_RIGHTS` によるファイルディスクリプターの受け渡しを含む `sendmsg`/`recvmsg`、ソケットオプション、シャットダウンとクローズ、ペアの再作成、待機時間ゼロの `poll` を組み合わせます。ケースは 256 バイト、最大 24 ステップです。ソケットのパスやネットワーク上の相手にはバインドしません。実行前に直前の入力を `pending-unixsock-<PID>.case` に保存し、観測できる新しい特徴を持つケースを保持します。ファジング実行ごとに新しい作業ディレクトリを使ってください。
 
+新しい v2 ケースが `SCM_RIGHTS` を送る場合、既定では `/dev/null` のファイルディスクリプターを渡します。`--socket-rights` を指定すると、生成したケース全体で有効なソケット端点を最大 1 つ `SCM_RIGHTS` で渡せます。この選択はケースに保存され、再実行でも適用されます。既存の v1 ケースは従来の再実行動作を維持します。専用 Mac がオフラインのため、新しい v2 モードはまだ SSH 上でビルドもテストもしていません。
+
 ```sh
 ./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
+./build/odyssey-unixsock fuzz --duration 60 --socket-rights --workdir runs/unixsock-rights
 ./build/odyssey-unixsock replay --case PATH --workdir runs/unixsock-replay
 ```
 
@@ -104,6 +107,28 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
 ```
 
 リモートでのビルド、セルフテスト、コーパスツールの Python テスト 8 件は通過しました。最初の 1,000 ケースの UNIX ソケットスモークテストの直後に専用 Mac が応答しなくなったため、テスト結果と関連するパニックの有無は調査中です。この試行をスモークテスト成功や脆弱性の証拠として扱わないでください。
+
+実験段階の Mach ポートファザーは、自分のタスクに割り当てた受信権と送信権を使って状態遷移を試します。権限の割り当て、挿入、解放、破棄、再作成、サイズを制限したインラインデータ、領域外（OOL）メモリ、ポート記述子メッセージの送受信、キュー上限の設定、参照数の照会を組み合わせます。ファジング時に `--ool-ports` を付けると、自分のタスクで作成した最大 2 個のポート名を含む OOL ポート配列メッセージも生成します。このモードのセルフテストは `selftest --ool-ports` で別に実行し、対象側が配列を拒否した場合は送受信経路が未検証であると表示します。再実行はケースに保存されたモードに従います。ポートスロットは最大 8 個で、ケースは 256 バイト、最大 24 ステップです。送受信の待機時間はゼロで、ケースごとにポートを片付けます。他のタスクのポートは対象にしません。専用 Mac がオフラインのため、新しい v2 記述子モードはまだ SSH 上でビルドもテストもしていません。
+
+実行ごとに新しい作業ディレクトリを使ってください。ファザーは各ケースの実行前に `pending-machport-<PID>.case` を書き込み、観測できる新しい特徴を持つケースを `workdir/corpus/` に保存します。既定の `--checkpoint-every 1` は毎回そのファイルをディスクに同期します。64 や 256 など大きな値にすると処理量が増える可能性がありますが、パニックで中断された場合に最後の入力が失われることがあります。再実行時には保存済みのフィードバックと新しい結果を比較し、一致したかどうかを表示します。
+
+```sh
+./build/odyssey-machport fuzz --duration 60 --workdir runs/machport-first
+./build/odyssey-machport fuzz --duration 60 --checkpoint-every 64 \
+  --seed-corpus runs/machport-first/corpus --workdir runs/machport-next
+./build/odyssey-machport fuzz --duration 60 --ool-ports \
+  --workdir runs/machport-ool-ports
+./build/odyssey-machport replay --case PATH --workdir runs/machport-replay
+```
+
+保存済みのスナップショットから再開するには、`scripts/machport-corpus.py` を使って新しい作業ディレクトリに取り込み、その `corpus/` を次の実行で読み取り専用の `--seed-corpus` に指定します。取り込みツールは旧 v1 と新 v2 の 256 バイトのケース、ファイル名、フィードバック、ファイルの競合を検証し、`--expected-sha256` で既知のアーカイブのハッシュも確認できます。既存の v1 ケースの再実行時の動作とハッシュは維持します。新しいスナップショットは `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz` で作成できます。Mach ポートのスナップショットはまだ提供していません。
+
+```sh
+python3 scripts/machport-corpus.py import --archive ARCHIVE.tar.gz \
+  --workdir runs/machport-seeds
+./build/odyssey-machport fuzz --duration 60 \
+  --seed-corpus runs/machport-seeds/corpus --workdir runs/machport-from-archive
+```
 
 Mach VM ファザーは、自分のタスクの匿名メモリで `mach_vm_allocate`、`mach_vm_protect`、`mach_vm_inherit`、`mach_vm_remap`、`mach_vm_region`、`mach_vm_deallocate` の状態遷移を探索します。1 件の入力は最大 24 ステップ、8 個のマッピングスロット、使用中のマッピング全体で 256 ページに制限します。毎回の実行前に直前の入力をディスクへ保存します。ファジングの実行ごとに新しい作業ディレクトリが必要です。保存された `pending-machvm-<PID>.case` やコーパスのケースは、別の作業ディレクトリで再実行してください。保存された動作フィードバックだけでは脆弱性を証明できません。
 
@@ -152,7 +177,42 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
   --success-bias 50 --duration 300 --workdir runs/AppleM2ScalerCSCDriver-0
 ```
 
-`--selector-file` にセレクター番号を 1 行ずつ指定すると、呼び出しの 90% をその番号に集中し、残りで全範囲を探索します。入力サイズは一般的な構造体の長さを優先します。`profile --class CLASS --type N --selector-max 64` は 1 つのサービスに対する空入力の結果を記録し、各呼び出しの直前にセレクターを表示します。戻りコードの違いだけでセキュリティ上の問題とは判断しません。
+### 出力内容のフィードバック
+
+汎用 IOKit ファザーでは、`--output-feedback-selector N` で 1 つのセレクター、または `--output-feedback-all` で設定範囲内のすべてのセレクターについて、出力内容のフィードバックを有効にできます。両方を同時には指定できず、`N` は `--selector-max` より小さくする必要があります。出力を伴う成功呼び出しについて、初期化済みのスカラー値と返されたバイト出力の先頭 `--output-feedback-bytes` バイトまで（既定値 1024）をハッシュ化します。新しい出力は同じ入力を新しいユーザークライアント接続 2 つで再実行して確認し、別の `corpus/c<hash>.case` に保存します。`--output-feedback-limit` は全体の新しい出力ケース数（既定値 512）、`--output-feedback-probes` は全体の確認試行回数（既定値 4096）を制限します。これらの調整オプションにはどちらかの出力モードが必要です。全セレクターモードでは、セレクターごとに確認 128 回、保存ケース 32 件の上限も設けます。保存件数には読み込んだ既存コーパスも含みます。再確認の呼び出しにより、実行速度が下がる場合があります。
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class AppleM2ScalerCSCDriver --name AppleM2ScalerCSCDriver --type 0 \
+  --selector-max 64 --output-feedback-selector 11 \
+  --output-feedback-bytes 1024 --output-feedback-limit 512 \
+  --output-feedback-probes 4096 --duration 60 \
+  --workdir runs/AppleM2ScalerCSCDriver-output
+```
+
+専用テスト Mac がオフラインのため、この機能のリモートでのビルドと検証はまだ完了していません。異なる出力や再確認された出力だけでは脆弱性を証明できません。
+
+キャンペーン全体で出力フィードバックを使うには、`scripts/campaign.py` に `--output-feedback-all` を渡します。各対象に転送され、特定のセレクターを強制的に優先しません。集計には `output_mode=all`、確認を試みたセレクター数、出力コーパスに含まれるセレクター数、セレクターごとの上限が表示されます。
+
+### 適応的なセレクター選択
+
+汎用 IOKit ファザーに `--adaptive-selectors` を指定すると、成功呼び出しや新しいステータス、確認済みの出力フィードバックを生んだセレクターに、より多くの呼び出しを割り当てます。開始時に既存コーパスの結果を読み込み、実行中はセレクターごとの統計を上限付きで更新します。各ワーカーの最終入力 5 件につき 1 件は設定されたセレクター範囲全体から一様に選び、セレクターファイル外も探索します。フラグを指定しない場合の既定の選択動作は維持されます。`scripts/campaign.py` も同じフラグを各対象の実行に渡します。この変更はソースのみで、専用 Mac でのビルド、性能測定、実行検証はまだ行っていません。
+
+`--adaptive-selectors` を無効にした場合、ワーカーごとに 64 枠の完全一致ステータスフィードバックキーのキャッシュも使います。共有コーパスに既に記録したキーがキャッシュにあれば共有ロックを省き、その回数を集計の `status_cache_hits` に表示します。この変更による処理量の向上はまだ測定していません。
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv \
+  --per-target-seconds 60 --workers 2 --cycles 1 --adaptive-selectors
+```
+
+キャンペーンの別オプション `--adaptive-targets` は、対象ごとに直近の正常終了した最大 4 回の実行から、1 秒当たりの新しいフィードバックを使って次の実行順を決めます。対象が 5 件以上あり、有用な履歴がある場合は、各サイクルの枠の少なくとも 4 分の 1 を巡回順の探索に使い、残りは最近のフィードバックを優先します。履歴がなければ全対象を 1 回ずつ実行します。選択理由は各実行の `selection.json` に残ります。この指標はカーネルのコードカバレッジではなく、処理量や脆弱性発見率の向上もまだ測定していません。
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv \
+  --per-target-seconds 60 --cycles 2 --adaptive-targets --output-feedback-all
+```
+
+適応的な選択を無効にした場合、`--selector-file` にセレクター番号を 1 行ずつ指定すると、呼び出しの 90% をその番号に集中し、残りで全範囲を探索します。入力サイズは一般的な構造体の長さを優先します。`profile --class CLASS --type N --selector-max 64` は 1 つのサービスに対する空入力の結果を記録し、各呼び出しの直前にセレクターを表示します。戻りコードの違いだけでセキュリティ上の問題とは判断しません。
 
 停止し得るセレクターを切り分けるには、各呼び出しを別プロセスで実行します。タイムアウトしたプロセスを終了できない場合、実行器は停止し、そのセレクターと PID を記録します。
 
@@ -166,6 +226,21 @@ python3 scripts/profile-sweep.py --class IOHIDSystem --name IOHIDSystem \
 ```sh
 python3 scripts/summarize-profiles.py profiles/macos-26A434/profile-*.tsv
 ```
+
+### ImageIO のユーザー空間デコード
+
+`odyssey-imageio` は画像データを変異させ、ファザープロセス内で ImageIO ソースの作成、プロパティの読み取り、サムネイル生成、サイズを制限した描画を行います。PNG、TIFF、GIF、JPEG のシードを内蔵し、ホストでエンコードできる場合は HEIC も試します。追加する 1～16,384 バイトの通常の画像ファイルは、`--seed-file FILE` を繰り返して指定できます。ユーザー空間プロセスのクラッシュはカーネルパニックとは別です。
+
+```sh
+./build/odyssey-imageio fuzz --duration 60 --workdir runs/imageio-001
+./build/odyssey-imageio replay \
+  --case runs/imageio-001/pending-imageio-PID.case \
+  --workdir runs/imageio-replay-001
+python3 scripts/collect-userland-crashes.py runs/imageio-001
+python3 scripts/triage-userland.py runs --list
+```
+
+`PID` は実行ディレクトリに記録された実際のファイル名に置き換えます。ケースには画像データそのものが入るため、再実行時に元のシードファイルは不要です。コーパスのケースを再実行すると `expected_feedback` と `match=yes|no` を表示し、フィードバックを記録していない直前の入力では `match=not_recorded` と表示します。ファジングと再実行には毎回新しい作業ディレクトリを使い、再実行時に指定しなければ一意のディレクトリを作ります。以前のコーパスから続ける場合は新しいファジング用ディレクトリへコピーします。起動時には保存した画像ケースを現在の OS で再度デコードしてからフィードバックを利用します。変異用のメモリ内コーパスを最大 2,048 件に保ちながらファジングを続け、要約には追跡したフィードバック数とテーブルの飽和状態を表示します。各デコード前に直前の入力を書き出し、既定の `--checkpoint-every 1` は毎回ディスクへ同期します。間隔を延ばすと処理量が増える可能性がありますが、クラッシュ直前の入力を失う場合もあります。収集器は実行の時間範囲にある `odyssey-imageio` の `.crash` または `.ips` レポートと直前の入力をそれぞれ `userland-crashes/reports/` と `userland-crashes/inputs/` にコピーし、変更しないマニフェストを `userland-crashes/collections/` に保存します。トリアージは例外と安定した 3 つのスタックフレームがあればそれで分類し、なければレポートの完全一致だけをまとめ、実行ごとの観測は別に残します。収集が不完全な場合はコピー済みレポートを保持したまま、トリアージが失敗状態で終了します。同じ時間範囲にある入力とクラッシュレポートだけでは因果関係を証明できません。
 
 ## パニックレポートの収集
 
@@ -181,19 +256,31 @@ python3 scripts/collect-panics.py runs/IOHIDSystem-1
 
 ## 公開済みの問題の回帰テスト
 
-`make test` の後、公開資料に記載された IOSurface の並行呼び出し経路を、専用 Mac で回数を制限して試せます。実行ごとに独立した証拠ディレクトリを作成し、パニックの収集と重複分類を自動で行います。
+`known/known_issues.json` には、公開済みの問題の経路を 4 件登録しています。IOSurface の並行呼び出し (`CVE-2024-44285`)、AF_UNIX データグラム (`CVE-2024-27815`)、AppleKeyStore の接続寿命の競合 (`CVE-2026-20637`)、AIO/kqueue に保存されたデータの情報漏えい経路 (`CVE-2026-84530`) です。[Apple は最後の問題を macOS Tahoe 26.7 のセキュリティアップデートに記載しています](https://support.apple.com/en-us/149042)。`build/known-84530` は最大 5 秒間動作し、機密性のある元の値ではなく `candidate|not_observed|unavailable` の観測結果を表示します。候補は未検証です。いずれも時間と呼び出し回数を制限した検査であり、既知の脆弱性を網羅するものではありません。専用 Mac が復旧したら、SSH 経由でのみビルドと実行を行ってください。
 
 ```sh
+make test
 python3 scripts/known-regression.py list
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001
 python3 scripts/known-regression.py run --id CVE-2024-44285 \
   --duration 5 --iterations 5000000
 ```
 
-`not_reproduced_in_this_run` は、その実行でパニックを観測しなかったという意味です。レポートがあれば `unverified_panic_candidate` と記録します。既知の CVE のテスト経路で発生しただけでは、その CVE の再現や修正後の回帰とは判定しません。脆弱性を主張する前に、カーネルレポート、固有のシグネチャ、OS バージョンを確認する必要があります。
+バッチが中断した場合は、同じオプションで続行します。
+
+```sh
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001 --resume
+```
+
+`run-all` は各ケースに公開再現で検証されたアーキテクチャと OS 範囲がある場合に調べ、範囲外のケースをスキップします。バッチの `summary.json` と、実行したケースごとの証拠ディレクトリおよび `result.json` を保存します。続行時に、実行中だったケースは再実行せず、未検証の証拠として保存します。AF_UNIX の公開再現が検証された環境は x86_64 Sonoma 14.2–14.4、AppleKeyStore の公開試験範囲は arm64 macOS 26.1–26.2 です。以前調査した arm64 macOS 27.0.1 の Mac では両方ともスキップされます。[AIO/kqueue の公開 macOS 用コード](https://github.com/vschko/CaseStudies/blob/main/CVE-2026-84530/poc-macos.c) は検証済みの Mac ビルドやアーキテクチャを示していないため、この伏せ字で結果を出す検査はバッチではスキップします。このケースを意図的に単独実行するには `--allow-outside-verified-environment` が必要です。
+
+`not_reproduced_in_this_run` は、その実行でパニックレポートを観測しなかったという意味です。レポートがあれば `unverified_panic_candidate` と記録します。AIO/kqueue の検査では、パニックレポートがなければ `candidate`、`unavailable`、`not_observed` はそれぞれ `unverified_disclosure_candidate`、`oracle_unavailable`、`not_reproduced_in_this_run` と記録されます。この結果だけでは CVE の一致を判断できません。分類器が公開済み CVE を結び付けるのは、実行時間の範囲が確定し、カタログで検証したパニック文が完全一致した場合だけです。現在、そのような検証済みシグネチャはありません。一般的な障害は原本が完全に同じ場合だけ重複処理し、異なるレポートをまとめるには特徴的なパニック文とカーネル拡張情報の一致が必要です。脆弱性を主張する前に、レポート全体、OS バージョン、再現経路を確認してください。バッチ実行器と AF_UNIX・AppleKeyStore・AIO/kqueue 検査は、専用 Mac でのビルドと実行検証を待っています。
 
 ## リモートの簡易テスト
 
-このスクリプトはリポジトリをテスト Mac にコピーし、ビルド、自己検証、サービスのスキャン、10 秒間のファジングを実行します。SSH パスワード認証の場合、最初の接続で入力したパスワードを使い、残りの手順ではその接続を再利用します。
+このスクリプトはソース、スクリプト、テスト、公開済み脆弱性の一覧、ターゲット、シードをテスト用 Mac にコピーします。全ターゲットをビルドし、C のセルフテストと Python の単体テスト、一覧の読み込み確認、IOKit サービスのスキャン、時間と回数を制限した IOKit・ImageIO のファジングを実行します。各ファジング実行には新しい証拠ディレクトリを使います。SSH パスワード認証の場合、最初の接続で入力したパスワードを使い、残りの手順ではその接続を再利用します。
 
 ```sh
 ./scripts/remote-smoke.sh USER@TEST_MAC IOHIDSystem 1
@@ -203,4 +290,4 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
 
 ## 現在の対象範囲
 
-対象は IOKit ユーザークライアントの同期メソッド呼び出し、公開 IOSurface API、一部の kqueue イベントフィルター、自分のタスクに限定した Mach VM 呼び出し、範囲を制限した AF_UNIX ソケットペア操作です。任意の Mach メッセージ、その他の BSD システムコール、全ドライバーの有効な状態遷移、カーネル内部のカバレッジ計測は含みません。発見数やカバレッジは保証されず、フィードバックの増加だけでは脆弱性を示しません。パニックが発生した場合は再現入力とレポートを保存し、原因を別途分析してください。
+対象は IOKit ユーザークライアントの同期メソッド呼び出し、公開 IOSurface API、一部の kqueue イベントフィルター、自分のタスクに限定した Mach VM 呼び出しと Mach ポートメッセージ、範囲を制限した AF_UNIX ソケットペア操作です。任意の Mach メッセージや他のタスクのポート、その他の BSD システムコール、全ドライバーの有効な状態遷移、カーネル内部のカバレッジ計測は含みません。発見数やカバレッジは保証されず、フィードバックの増加だけでは脆弱性を示しません。パニックが発生した場合は再現入力とレポートを保存し、原因を別途分析してください。

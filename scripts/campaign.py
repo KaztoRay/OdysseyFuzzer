@@ -4,6 +4,8 @@
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import json
+import math
 import os
 import re
 import subprocess
@@ -36,6 +38,130 @@ def close_run_window(directory: Path, status: int) -> None:
         os.fsync(marker.fileno())
 
 
+def read_log_tail(path: Path, limit: int = 128 * 1024) -> str:
+    """Bound scheduler memory even if a failing target writes a large log."""
+    with path.open("rb") as log:
+        log.seek(0, os.SEEK_END)
+        size = log.tell()
+        log.seek(max(0, size - limit))
+        tail = log.read()
+    if size > limit:
+        tail = tail.partition(b"\n")[2]
+    return tail.decode("utf-8", errors="replace")
+
+
+def feedback_observation(log: str, duration_limit: int) -> tuple[int, float] | None:
+    """Read the fuzzer's final summary as a scheduling hint, not coverage."""
+    output_new = 0
+    for line in reversed(log.splitlines()):
+        if line.startswith(("output_mode=all ", "output_selector=")):
+            fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
+            try:
+                output_new = int(fields["output_new"])
+            except (KeyError, ValueError):
+                return None
+            if output_new < 0:
+                return None
+            continue
+        if not line.startswith("executions="):
+            continue
+        fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
+        try:
+            executions = int(fields["executions"])
+            discoveries = int(fields["new"])
+            rate = float(fields["rate"].removesuffix("/s"))
+        except (KeyError, ValueError):
+            return None
+        # `new` includes output discoveries; one call can add both a status
+        # case and an output case, so `new` can exceed executions.
+        if (executions < 0 or discoveries < output_new or
+                output_new > executions or
+                discoveries > executions + output_new or
+                not math.isfinite(rate) or rate < 0):
+            return None
+        observed_seconds = executions / rate if rate > 0 else duration_limit
+        return discoveries, max(1.0, observed_seconds)
+    return None
+
+
+def recent_history(root: Path, targets: list[tuple[str, int, str]],
+                   duration_limit: int) -> dict[tuple[str, int, str], list[tuple[int, float]]]:
+    history = {target: [] for target in targets}
+    for target in targets:
+        runs = run_dir(root, *target) / "runs"
+        if not runs.is_dir():
+            continue
+        for directory in sorted(runs.iterdir(), reverse=True):
+            if len(history[target]) >= 4:
+                break
+            if not directory.is_dir():
+                continue
+            marker, log = directory / "run-end", directory / "campaign.log"
+            if not marker.is_file() or not log.is_file():
+                continue
+            try:
+                ended = marker.read_text(encoding="utf-8")
+                if not re.search(r"(?m)^status=0$", ended):
+                    continue
+                observation = feedback_observation(read_log_tail(log),
+                                                   duration_limit)
+            except (OSError, UnicodeError):
+                continue
+            if observation is not None:
+                history[target].append(observation)
+        history[target].reverse()
+    return history
+
+
+def novelty_score(observations: list[tuple[int, float]]) -> float:
+    recent = observations[-4:]
+    return sum(new for new, _ in recent) / max(
+        1.0, sum(seconds for _, seconds in recent))
+
+
+def adaptive_schedule(targets: list[tuple[str, int, str]],
+                      history: dict[tuple[str, int, str], list[tuple[int, float]]],
+                      cycle: int) -> list[tuple[str, int, str]]:
+    """Spend at least a quarter of slots exploring while favoring recent novelty."""
+    if len(targets) < 5:
+        return targets.copy()
+    score = {target: novelty_score(history.get(target, [])) for target in targets}
+    if not any(score.values()):
+        return targets.copy()
+    budget = len(targets)
+    explore_count = (budget + 3) // 4
+    start = ((cycle - 1) * explore_count) % budget
+    schedule = [targets[(start + index) % budget] for index in range(explore_count)]
+    counts = {target: schedule.count(target) for target in targets}
+    cap = max(2, explore_count)
+    order = {target: index for index, target in enumerate(targets)}
+    while len(schedule) < budget:
+        eligible = [target for target in targets if counts[target] < cap]
+        chosen = max(eligible, key=lambda target: (
+            score[target] / (1 + counts[target]), -counts[target], -order[target]))
+        schedule.append(chosen)
+        counts[chosen] += 1
+    return schedule
+
+
+def record_selection(directory: Path, target: tuple[str, int, str], cycle: int,
+                     slot: int, role: str, score: float,
+                     observed_runs: int) -> None:
+    """Keep the scheduler decision beside this run's panic evidence."""
+    payload = {
+        "class": target[0], "open_type": target[1], "name": target[2],
+        "cycle": cycle, "slot": slot, "role": role,
+        "recent_new_feedback_per_second": score,
+        "recent_completed_runs": observed_runs,
+        "metric_warning": "status novelty is not kernel coverage or a vulnerability",
+    }
+    with (directory / "selection.json").open("x", encoding="utf-8") as output:
+        json.dump(payload, output, indent=2, ensure_ascii=False)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=Path("build/odyssey-fuzz"))
@@ -48,6 +174,12 @@ def main() -> int:
     parser.add_argument("--cycles", type=int, default=1, help="0 repeats until interrupted")
     parser.add_argument("--root", type=Path, default=Path("runs/campaign"))
     parser.add_argument("--checkpoint-every", type=int, default=1)
+    parser.add_argument("--adaptive-selectors", action="store_true",
+                        help="give more calls to selectors with useful observed feedback")
+    parser.add_argument("--adaptive-targets", action="store_true",
+                        help="allocate later target slots using recent novelty, with an exploration floor")
+    parser.add_argument("--output-feedback-all", action="store_true",
+                        help="confirm and retain bounded output feedback across selectors")
     args = parser.parse_args()
     if not (args.targets or args.class_name or args.all):
         parser.error("select --targets, --class, or --all")
@@ -96,13 +228,29 @@ def main() -> int:
 
     args.root.mkdir(parents=True, exist_ok=True)
     print(f"targets={len(targets)} {scan_summary}", flush=True)
+    ordered_targets = sorted(targets)
+    history = recent_history(args.root, ordered_targets, args.per_target_seconds) \
+        if args.adaptive_targets else {}
     cycle = 0
     try:
         while args.cycles == 0 or cycle < args.cycles:
             cycle += 1
-            for cls, kind, name in sorted(targets):
+            cycle_score = {target: novelty_score(history.get(target, []))
+                           for target in ordered_targets} if args.adaptive_targets else {}
+            guided = (args.adaptive_targets and len(ordered_targets) >= 5 and
+                      any(cycle_score.values()))
+            schedule = (adaptive_schedule(ordered_targets, history, cycle)
+                        if args.adaptive_targets else ordered_targets)
+            explore_count = (len(ordered_targets) + 3) // 4
+            for slot, (cls, kind, name) in enumerate(schedule):
                 target_dir = run_dir(args.root, cls, kind, name)
                 directory = new_evidence_dir(target_dir, cycle)
+                if args.adaptive_targets:
+                    target = cls, kind, name
+                    role = "explore" if guided and slot < explore_count else \
+                        "guided" if guided else "broad"
+                    record_selection(directory, target, cycle, slot, role,
+                                     cycle_score[target], len(history[target]))
                 corpus_dir = target_dir / "corpus"
                 command = [str(binary), "fuzz", "--class", cls, "--name", name,
                            "--type", str(kind), "--duration", str(args.per_target_seconds),
@@ -112,6 +260,10 @@ def main() -> int:
                 selector_file = targets[(cls, kind, name)]
                 if selector_file:
                     command.extend(["--selector-file", str(selector_file)])
+                if args.adaptive_selectors:
+                    command.append("--adaptive-selectors")
+                if args.output_feedback_all:
+                    command.append("--output-feedback-all")
                 print(f"cycle={cycle} target={cls}/{kind}/{name} run={directory}", flush=True)
                 timed_out = False
                 with (directory / "campaign.log").open("x", encoding="utf-8") as log:
@@ -138,6 +290,17 @@ def main() -> int:
                     return 1
                 if status:
                     print(f"target failed with status {status}: {directory}", file=sys.stderr)
+                elif args.adaptive_targets:
+                    try:
+                        observation = feedback_observation(
+                            read_log_tail(directory / "campaign.log"),
+                            args.per_target_seconds)
+                    except (OSError, UnicodeError):
+                        observation = None
+                    if observation is not None:
+                        recent = history[(cls, kind, name)]
+                        recent.append(observation)
+                        del recent[:-4]
     except KeyboardInterrupt:
         print("Stopped", file=sys.stderr)
     return 0
