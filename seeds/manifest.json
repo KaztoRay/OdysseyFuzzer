@@ -9,6 +9,16 @@
       "source_macos_version": "27.0.1",
       "source_macos_build": "26A434",
       "description": "IOSurface structured API feedback cases from the dedicated test Mac."
+    },
+    {
+      "path": "iosurface-race-2026-10-08.tar.gz",
+      "sha256": "918104e13922054b66e23d4794b7f9090e5bb1fd2e06a8cce44dcfe87c4b971d",
+      "case_count": 13298,
+      "case_format_version": 2,
+      "source_code_commit": "58c829f",
+      "source_macos_version": "27.0.1",
+      "source_macos_build": "26A434",
+      "description": "Deduplicated IOSurface structured and concurrent API feedback cases from the dedicated test Mac."
     }
   ]
 }
