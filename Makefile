@@ -3,7 +3,7 @@ CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -pthread
 LDFLAGS := -framework IOKit -framework CoreFoundation
 
 .PHONY: all clean test
-all: build/odyssey-fuzz build/odyssey-surface build/odyssey-kqueue build/odyssey-machvm build/odyssey-machport build/odyssey-unixsock build/known-44285
+all: build/odyssey-fuzz build/odyssey-surface build/odyssey-kqueue build/odyssey-machvm build/odyssey-machport build/odyssey-unixsock build/known-44285 build/known-27815 build/known-20637
 
 build/odyssey-fuzz: src/odyssey.c
 	mkdir -p build
@@ -33,7 +33,15 @@ build/known-44285: src/known_44285.c
 	mkdir -p build
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
-test: build/odyssey-fuzz build/odyssey-surface build/odyssey-kqueue build/odyssey-machvm build/odyssey-machport build/odyssey-unixsock build/known-44285
+build/known-27815: src/known_27815.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $< -o $@
+
+build/known-20637: src/known_20637.c
+	mkdir -p build
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+test: build/odyssey-fuzz build/odyssey-surface build/odyssey-kqueue build/odyssey-machvm build/odyssey-machport build/odyssey-unixsock build/known-44285 build/known-27815 build/known-20637
 	./build/odyssey-fuzz selftest
 	./build/odyssey-surface selftest
 	./build/odyssey-kqueue selftest
@@ -41,6 +49,8 @@ test: build/odyssey-fuzz build/odyssey-surface build/odyssey-kqueue build/odysse
 	./build/odyssey-machport selftest
 	./build/odyssey-unixsock selftest
 	./build/known-44285 --selftest
+	./build/known-27815 --selftest
+	./build/known-20637 --selftest
 
 clean:
 	rm -rf build

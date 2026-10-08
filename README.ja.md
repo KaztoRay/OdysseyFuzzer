@@ -230,15 +230,27 @@ python3 scripts/collect-panics.py runs/IOHIDSystem-1
 
 ## 公開済みの問題の回帰テスト
 
-`make test` の後、公開資料に記載された IOSurface の並行呼び出し経路を、専用 Mac で回数を制限して試せます。実行ごとに独立した証拠ディレクトリを作成し、パニックの収集と重複分類を自動で行います。
+`known/known_issues.json` には、公開済みの問題の経路を一部登録しています。現在は IOSurface の並行呼び出し経路 (`CVE-2024-44285`)、AF_UNIX データグラム経路 (`CVE-2024-27815`)、AppleKeyStore の接続寿命をめぐる競合経路 (`CVE-2026-20637`) があります。実行時間と呼び出し回数を制限した検査であり、既知の脆弱性を網羅するものではありません。専用 Mac が復旧したら、SSH 経由でのみビルドと実行を行ってください。
 
 ```sh
+make test
 python3 scripts/known-regression.py list
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001
 python3 scripts/known-regression.py run --id CVE-2024-44285 \
   --duration 5 --iterations 5000000
 ```
 
-`not_reproduced_in_this_run` は、その実行でパニックを観測しなかったという意味です。レポートがあれば `unverified_panic_candidate` と記録します。既知の CVE のテスト経路で発生しただけでは、その CVE の再現や修正後の回帰とは判定しません。脆弱性を主張する前に、カーネルレポート、固有のシグネチャ、OS バージョンを確認する必要があります。
+バッチが中断した場合は、同じオプションで続行します。
+
+```sh
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001 --resume
+```
+
+`run-all` は各ケースの公開再現で検証されたアーキテクチャと OS 範囲を調べ、範囲外のケースをスキップします。バッチの `summary.json` と、実行したケースごとの証拠ディレクトリおよび `result.json` を保存します。続行時に、実行中だったケースは再実行せず、未検証の証拠として保存します。AF_UNIX の公開再現が検証された環境は x86_64 Sonoma 14.2–14.4、AppleKeyStore の公開試験範囲は arm64 macOS 26.1–26.2 です。以前調査した arm64 macOS 27.0.1 の Mac では両方ともスキップされます。範囲外で単一ケースを明示的に試すには `--allow-outside-verified-environment` が必要ですが、それだけで適用可能性が証明されるわけではありません。
+
+`not_reproduced_in_this_run` は、その実行でパニックレポートを観測しなかったという意味です。レポートがあれば `unverified_panic_candidate` と記録します。分類器が公開済み CVE を結び付けるのは、実行時間の範囲が確定し、カタログで検証したパニック文が完全一致した場合だけです。現在、そのような検証済みシグネチャはありません。一般的な障害は原本が完全に同じ場合だけ重複処理し、異なるレポートをまとめるには特徴的なパニック文とカーネル拡張情報の一致が必要です。脆弱性を主張する前に、レポート全体、OS バージョン、再現経路を確認してください。新しいバッチ実行器と AF_UNIX・AppleKeyStore 検査のビルド・実行は、専用 Mac の復旧待ちです。
 
 ## リモートの簡易テスト
 

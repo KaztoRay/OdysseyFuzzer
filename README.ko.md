@@ -232,15 +232,27 @@ python3 scripts/collect-panics.py runs/IOHIDSystem-1
 
 ## 공개 취약점 회귀 실행
 
-`make test` 뒤 전용 Mac에서 공개된 IOSurface 동시 호출 경로를 제한된 횟수로 확인할 수 있습니다. 실행마다 별도의 증거 디렉터리가 생기고 패닉 수집·중복 분류가 자동으로 이어집니다.
+`known/known_issues.json`에는 공개된 취약점 경로 일부를 기록합니다. 현재 IOSurface 동시 호출 경로(`CVE-2024-44285`), AF_UNIX 데이터그램 경로(`CVE-2024-27815`), AppleKeyStore 연결 수명 경합 경로(`CVE-2026-20637`)가 있습니다. 실행 시간과 호출 수가 제한된 탐침이며, 기존 취약점 전체를 다루지는 않습니다. 전용 Mac이 복구되면 SSH에서만 빌드하고 실행하세요.
 
 ```sh
+make test
 python3 scripts/known-regression.py list
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001
 python3 scripts/known-regression.py run --id CVE-2024-44285 \
   --duration 5 --iterations 5000000
 ```
 
-결과의 `not_reproduced_in_this_run`은 해당 실행에서 패닉을 관찰하지 못했다는 뜻입니다. 리포트가 나오면 `unverified_panic_candidate`로 기록합니다. 기존 CVE의 테스트 경로에서 발생했다는 사실만으로 그 CVE의 재현이나 수정 이후 회귀로 판정하지 않습니다. 취약점을 주장하기 전에 커널 로그, 고유 서명, OS 버전을 확인해야 합니다.
+배치가 중단된 경우 같은 옵션으로 이어 가세요.
+
+```sh
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001 --resume
+```
+
+`run-all`은 사례별로 공개 재현이 검증된 아키텍처와 OS 범위를 확인하고, 범위를 벗어난 사례는 건너뜁니다. 배치의 `summary.json`과 실행된 사례별 증거 디렉터리·`result.json`을 남깁니다. 이어서 실행할 때 중단 중이던 사례는 재실행하지 않고 미검증 증거로 보존합니다. AF_UNIX 공개 재현은 x86_64 Sonoma 14.2–14.4에서, AppleKeyStore 공개 시험은 arm64 macOS 26.1–26.2에서만 검증됐습니다. 기존에 프로파일한 arm64 macOS 27.0.1 장비에서는 둘 다 건너뜁니다. 범위 밖에서 단일 사례를 명시적으로 시도하려면 `--allow-outside-verified-environment`가 필요하며, 실행만으로 적용 가능성이 확인되지는 않습니다.
+
+`not_reproduced_in_this_run`은 해당 실행에서 패닉 리포트를 관찰하지 못했다는 뜻입니다. 리포트가 나오면 `unverified_panic_candidate`로 기록합니다. 분류기는 실행 시간 범위가 확정되고 카탈로그에서 검토한 패닉 문구가 정확히 일치할 때만 기존 CVE를 연결합니다. 현재 그런 검토된 서명은 없습니다. 일반적인 오류는 원본 리포트가 정확히 같을 때만 중복 처리하고, 서로 다른 리포트는 특징적인 패닉 문구와 커널 확장 정보가 함께 일치해야 묶습니다. 취약점 주장 전 전체 리포트, OS 버전, 재현 경로를 확인해야 합니다. 새 배치 실행기와 AF_UNIX·AppleKeyStore 탐침은 전용 Mac 복구 전까지 코드만 작성된 상태입니다.
 
 ## 원격 스모크 테스트
 

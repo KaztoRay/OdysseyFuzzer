@@ -230,15 +230,27 @@ Run `python3 scripts/triage-findings.py runs --list` to see grouped findings, or
 
 ## Previously disclosed issue regressions
 
-After `make test`, a bounded regression can exercise a publicly documented IOSurface concurrent call path on a dedicated Mac. Every invocation gets its own evidence directory and automatically collects and groups any panic reports.
+The catalog in `known/known_issues.json` lists a small set of publicly disclosed paths: an IOSurface concurrent call path (`CVE-2024-44285`), an AF_UNIX datagram path (`CVE-2024-27815`), and an AppleKeyStore connection lifetime race (`CVE-2026-20637`). These are bounded probes, not a complete collection of known vulnerabilities. Build and run them only on the dedicated Mac over SSH after it is restored.
 
 ```sh
+make test
 python3 scripts/known-regression.py list
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001
 python3 scripts/known-regression.py run --id CVE-2024-44285 \
   --duration 5 --iterations 5000000
 ```
 
-`not_reproduced_in_this_run` means no panic was observed in that run. A report produces `unverified_panic_candidate`; running a known test path alone does not establish that the report matches that CVE or represents a post-fix regression. Review the kernel report, signature, and OS version before any vulnerability claim.
+If a batch is interrupted, resume it with the same options:
+
+```sh
+python3 scripts/known-regression.py run-all --duration 5 \
+  --workdir runs/known/batch-001 --resume
+```
+
+`run-all` checks the documented architecture and OS range of each case, skips cases outside it, and writes `summary.json` plus a separate evidence directory and `result.json` for each executed case. Resume preserves the interrupted case as unverified evidence instead of replaying it. The AF_UNIX public reproducer was verified only on x86_64 Sonoma 14.2–14.4, and the AppleKeyStore public test range is arm64 macOS 26.1–26.2; the previously profiled arm64 macOS 27.0.1 Mac would skip both. An explicit single-case attempt outside a documented range requires `--allow-outside-verified-environment` and does not verify applicability.
+
+`not_reproduced_in_this_run` means no panic report was observed in that run. A report produces `unverified_panic_candidate`; the test path and a report alone do not establish a CVE match or a post-fix regression. Triage assigns a disclosed CVE only when a reviewed exact panic signature in the catalog matches and the report has a bounded run window. There are no such reviewed signatures in the catalog yet. Generic faults are deduplicated by exact report content; distinctive panic messages require matching kernel extension context before nonidentical reports are grouped. Review the full report, OS version, and reproducer before any vulnerability claim. The new batch runner and the AF_UNIX and AppleKeyStore probes are source-only changes awaiting the dedicated Mac's return.
 
 ## Remote smoke test
 

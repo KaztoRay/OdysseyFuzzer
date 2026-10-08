@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,15 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
 COLLECT = ROOT / "scripts/collect-panics.py"
 TRIAGE = ROOT / "scripts/triage-findings.py"
+TRIAGE_SPEC = importlib.util.spec_from_file_location("triage_findings", TRIAGE)
+TRIAGE_MODULE = importlib.util.module_from_spec(TRIAGE_SPEC)
+TRIAGE_SPEC.loader.exec_module(TRIAGE_MODULE)
 
 
 def run_script(script: Path, *arguments: str) -> dict | str:
@@ -169,6 +174,100 @@ class PanicEvidenceTests(unittest.TestCase):
         result, _ = self.triage(run)
         self.assertEqual(result["new_findings"][0]["classification"],
                          "known_path_unverified_signature")
+        self.assertIsNone(result["new_findings"][0]["known_issue_id"])
+
+    def test_exact_reviewed_signature_is_required_for_known_identity(self) -> None:
+        message = "IOSurface allocator detected duplicate release of a tracked surface"
+        report = (f"panic(cpu 2 caller 0xABC): {message}\n"
+                  "Kernel Extensions in backtrace:\ncom.apple.iokit.IOSurface\n")
+        issue = {"component": "IOSurfaceRoot", "fixed_macos_version": "15.1",
+                 "panic_signatures": [{"type": "exact", "value": message,
+                                       "evidence_url": "https://example.org/advisory"}]}
+        bounded = {"status": "bounded_time_window"}
+        with mock.patch.object(TRIAGE_MODULE, "KNOWN", {"CVE-TEST": issue}):
+            self.assertEqual(TRIAGE_MODULE.classify_details(
+                None, report, {"macos": "ProductVersion: 15.1"}, bounded)[:2],
+                ("possible_post_fix_regression", "CVE-TEST"))
+            self.assertEqual(TRIAGE_MODULE.classify_details(
+                None, report + "irrelevant suffix\n", {}, bounded)[0],
+                "known_path_unverified_version")
+            self.assertEqual(TRIAGE_MODULE.classify_details(
+                None, report.replace(message, message + " in another path"),
+                {"macos": "ProductVersion: 15.1"}, bounded)[0],
+                "unverified_new_candidate")
+            self.assertEqual(TRIAGE_MODULE.classify_details(
+                None, report, {"macos": "ProductVersion: 15.1"},
+                {"status": "unbounded_time_window"})[0],
+                "unattributed_panic_candidate")
+        second = dict(issue, panic_signatures=issue["panic_signatures"])
+        with mock.patch.object(TRIAGE_MODULE, "KNOWN", {"CVE-TEST": issue,
+                                                        "CVE-OTHER": second}):
+            self.assertEqual(TRIAGE_MODULE.classify_details(
+                None, report, {"macos": "ProductVersion: 15.1"}, bounded)[0],
+                "unverified_new_candidate")
+        unix_issue = {"component": "Kernel / AF_UNIX datagram socket",
+                      "panic_component_hints": ["sbconcat_mbufs"],
+                      "fixed_macos_version": "14.5", "panic_signatures": []}
+        with mock.patch.object(TRIAGE_MODULE, "KNOWN", {"CVE-UNIX": unix_issue}):
+            self.assertEqual(TRIAGE_MODULE.classify_details(
+                "CVE-UNIX", "panic(cpu 0 caller 0xABC): sbconcat_mbufs failure",
+                {"macos": "ProductVersion: 14.4"}, bounded)[:2],
+                ("known_path_unverified_signature", None))
+
+    def test_reviewed_signature_requires_its_backtrace_extension(self) -> None:
+        message = "[iokit.IOCommandGate]: element modified after free"
+        issue = {"fixed_macos_version": "26.3", "panic_signatures": [{
+            "type": "exact", "value": message,
+            "required_kext": "com.apple.driver.AppleSEPKeyStore",
+            "evidence_url": "https://example.org/researcher-panic-log"}]}
+        prefix = f"panic(cpu 4 caller 0xABCD): {message}\n"
+        matching = prefix + ("Kernel Extensions in backtrace:\n"
+                             "com.apple.driver.AppleSEPKeyStore(2.0)\n")
+        unrelated = prefix + ("Kernel Extensions in backtrace:\n"
+                              "com.apple.driver.SomeOtherDriver(2.0)\n")
+        bounded = {"status": "bounded_time_window"}
+        environment = {"macos": "ProductVersion: 26.2"}
+        with mock.patch.object(TRIAGE_MODULE, "KNOWN", {"CVE-TEST": issue}):
+            self.assertEqual(TRIAGE_MODULE.classify_details(
+                None, json.dumps({"panicString": matching}), environment,
+                bounded)[:2], ("previously_disclosed_candidate", "CVE-TEST"))
+            self.assertEqual(TRIAGE_MODULE.classify_details(
+                None, unrelated, environment, bounded)[:2],
+                ("unverified_new_candidate", None))
+            self.assertEqual(TRIAGE_MODULE.classify_details(
+                None, prefix + "AppleSEPKeyStore\n", environment, bounded)[:2],
+                ("unverified_new_candidate", None))
+
+    def test_later_bounded_observation_updates_finding_without_duplicate(self) -> None:
+        run = create_run(self.base, "later-bounded", self.now - 100)
+        create_report(self.reports, "Kernel-later.panic",
+                      "panic(cpu 0 caller 0xABC): Kernel data abort at 0x9999\n",
+                      self.now - 20)
+        self.collect(run)
+        first, db = self.triage(run)
+        self.assertEqual(first["new_findings"][0]["classification"],
+                         "unattributed_panic_candidate")
+        end = run / "run-end"
+        end.write_text("completed\n")
+        os.utime(end, (self.now - 10, self.now - 10))
+        self.collect(run)
+        second, _ = self.triage(run)
+        self.assertEqual(second["new_findings"], [])
+        self.assertEqual(len(second["updated_findings"]), 1)
+        self.assertEqual(second["updated_findings"][0]["classification"],
+                         "unverified_new_candidate")
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM findings").fetchone()[0], 1)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM report_observations").fetchone()[0], 2)
+
+    def test_known_input_is_preserved_as_context_without_issue_match(self) -> None:
+        run = create_run(self.base, "known-input", self.now - 100, known=True)
+        (run / "input.bin").write_bytes(b"known-path-input")
+        manifest = self.collect(run)
+        evidence = manifest["known_regression"]
+        self.assertEqual(evidence["id"], "CVE-2024-44285")
+        self.assertEqual(evidence["evidence_status"],
+                         "run_input_only_no_issue_identity")
+        self.assertEqual(Path(evidence["input"]).read_bytes(), b"known-path-input")
 
     def test_legacy_manifest_is_archived_before_latest_copy_changes(self) -> None:
         run = create_run(self.base, "legacy", self.now - 100)
