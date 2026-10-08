@@ -973,7 +973,20 @@ static void fresh_case(unixsock_case_t *tc, bool socket_rights) {
     unsigned sender = rnd(2);
     add_step(tc, ACT_SEND, sender, 1 + rnd(3), 1 + rnd(SEND_BYTES),
              (uint32_t)rand64());
-    add_step(tc, ACT_RECV, 1 - sender, 2 + rnd(3), 1 + rnd(RECV_BYTES), 0);
+    /* Keep some queued rights in flight across a lifecycle operation. The
+       older SEND -> RECV prefix immediately consumed them in every fresh
+       case, leaving close/shutdown ordering to later mutations alone. Avoid
+       seeding the already observed SEND -> CLOSE(sender) -> SHUTDOWN(peer)
+       sequence directly; replay of existing cases is unchanged. */
+    unsigned route = rnd(4);
+    if (route == 1 || route == 2)
+        add_step(tc, ACT_SHUTDOWN, route == 1 ? sender : 1 - sender,
+                 rnd(3), 0, 0);
+    else if (route == 3)
+        add_step(tc, ACT_CLOSE, 1 - sender, 0, 0, 0);
+    if (route != 3)
+        add_step(tc, ACT_RECV, 1 - sender, 2 + rnd(3),
+                 1 + rnd(RECV_BYTES), 0);
     unsigned count = 3 + rnd(MAX_STEPS - tc->step_count - 2);
     for (unsigned i = 0; i < count; i++) {
         step_t s = random_step();

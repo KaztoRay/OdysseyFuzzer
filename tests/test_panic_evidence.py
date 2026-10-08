@@ -275,6 +275,8 @@ class PanicEvidenceTests(unittest.TestCase):
         self.assertEqual(cluster["strength"], "exact_normalized_kernel_stack")
         self.assertEqual(cluster["classification"], "unverified_panic_candidate")
         self.assertEqual(cluster["public_known_status"], "unconfirmed")
+        self.assertEqual(cluster["security_impact"],
+                         "confirmed_local_system_wide_availability_loss_on_26A434")
         self.assertIsNone(cluster["known_issue_id"])
         self.assertEqual(db.execute("SELECT occurrences FROM findings WHERE fingerprint=?",
                                     (cluster["fingerprint"],)).fetchone()[0], 3)
@@ -284,6 +286,22 @@ class PanicEvidenceTests(unittest.TestCase):
         self.assertEqual(
             cluster["positive_standalone_reproducer"]["panic_report_sha256"],
             "85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f"
+        )
+        non_admin = cluster["positive_non_admin_standalone_reproducer"]
+        self.assertEqual(non_admin["target_account"], "nobody")
+        self.assertEqual(non_admin["panic_process_uid"], 4294967294)
+        self.assertEqual(non_admin["panic_process_gid"], 4294967294)
+        self.assertEqual(non_admin["panic_process_parent"], "sudo")
+        self.assertEqual(non_admin["sip_preflight"], "enabled_before_run")
+        self.assertEqual(non_admin["panic_report_sha256"],
+                         "2cea84045f94d0b06d1f7838726fbb992e3bf848f497a03f17da552984478adb")
+        self.assertEqual(non_admin["source_sha256"],
+                         cluster["positive_standalone_reproducer"]["source_sha256"])
+        self.assertEqual(non_admin["tested_binary_sha256"],
+                         cluster["positive_standalone_reproducer"]["tested_binary_sha256"])
+        self.assertEqual(
+            TRIAGE_MODULE.REVIEWED_REPORTS[non_admin["panic_report_sha256"]],
+            cluster["internal_cluster_id"]
         )
 
         # Older triagers stored each address-bearing panic as an exact-byte

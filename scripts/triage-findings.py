@@ -214,6 +214,8 @@ def internal_details(key: str) -> dict:
         "security_impact": finding["security_impact"],
         "positive_isolated_replay_cases": finding["positive_isolated_replay_cases"],
         "positive_standalone_reproducer": finding.get("positive_standalone_reproducer"),
+        "positive_non_admin_standalone_reproducer": finding.get(
+            "positive_non_admin_standalone_reproducer"),
     }
 
 

@@ -164,3 +164,23 @@ Both disclosed paths differ from this single-threaded stream-socket
 `SCM_RIGHTS`/close/`shutdown` replay. Search results and path differences do
 not prove novelty or exclude a related underlying defect. Public-known status
 is unconfirmed; no CVE is assigned here.
+
+## One-factor shutdown controls
+
+[`standalone-shutdown-controls.c`](standalone-shutdown-controls.c) preserves the
+standalone program's socket setup, payload, descriptor count, and nonblocking
+sender probe. It requires explicit choices for shutdown direction, whether the
+queued right names the sending socket or a second `/dev/null` descriptor, and
+whether the sending FD is closed before shutdown. With no arguments it exits
+without opening a socket. Its source SHA-256 is
+`32dac5b1ed6d2f17856fe58c1c1292f3becbeb4f049905ad093929cb9266a7e3`.
+The dedicated Mac compiled it with `-std=c11 -O2 -g -Wall -Wextra -Werror`;
+the tested build SHA-256 is
+`286c5b62962db928b598a3ae280639f201f5cc336e55a633d2213770d8067ee7`.
+No control variant has been executed yet.
+
+Run one variant at a time only on the dedicated Mac, preserving each pre-run
+marker and any panic report. The first comparisons are `--shutdown rd` versus
+`--shutdown wr` with `--rights self --sender-close yes`. A file-only right or
+an open sender FD can then isolate the role of the queued socket reference.
+One normal return cannot establish that a variant is safe.

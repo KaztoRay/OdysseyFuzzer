@@ -1,7 +1,7 @@
 {
   "af_unix_mutex_lock_mtx_165_26A434": {
     "public_known_status": "unconfirmed",
-    "security_impact": "unconfirmed",
+    "security_impact": "confirmed_local_system_wide_availability_loss_on_26A434",
     "kernel_uuid": "95D4D299-EB6D-3F85-8B6D-B9F00605F492",
     "os_build": "26A434",
     "kernel_version_marker": "xnu-13432.1.9~1/RELEASE_ARM64_T8112",
@@ -24,7 +24,8 @@
       "9bd5a187b89c2d6b648b792175887a97d1130f35f396707391b7318914bbacb5",
       "79ec74920a6c1389222d775a843d4e395583c465ad05224978f416ee15ee085a",
       "45c820e281af5219768c4f3e573856f47cf0093493d3d7363dd2ee041f5b0aec",
-      "85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f"
+      "85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f",
+      "2cea84045f94d0b06d1f7838726fbb992e3bf848f497a03f17da552984478adb"
     ],
     "positive_isolated_replay_cases": [
       {
@@ -53,6 +54,20 @@
       "source_sha256": "0258026d30753c4d42b236c6a3d6697e6cfb0c71b6a42f62bc5a2c1029c60bfa",
       "tested_binary_sha256": "10ed5c1131b779ed66e5042933bbd44f9704ae391ac299d6d56d37352647dfa1",
       "panic_report_sha256": "85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f",
+      "result": "isolated_panic_on_dedicated_mac"
+    },
+    "positive_non_admin_standalone_reproducer": {
+      "target_account": "nobody",
+      "panic_process_uid": 4294967294,
+      "panic_process_gid": 4294967294,
+      "panic_process_parent": "sudo",
+      "sip_preflight": "enabled_before_run",
+      "source_path": "reproducers/unixsock-mutex-panic-20261008/standalone-shutdown.c",
+      "source_sha256": "0258026d30753c4d42b236c6a3d6697e6cfb0c71b6a42f62bc5a2c1029c60bfa",
+      "tested_binary_sha256": "10ed5c1131b779ed66e5042933bbd44f9704ae391ac299d6d56d37352647dfa1",
+      "panic_report_sha256": "2cea84045f94d0b06d1f7838726fbb992e3bf848f497a03f17da552984478adb",
+      "panic_time_kst": "2026-10-08T22:21:00.417981+09:00",
+      "remote_evidence_path": "evidence/unixsock-nobody-2026-10-08-xle2x433/panic-original.panic",
       "result": "isolated_panic_on_dedicated_mac"
     }
   }

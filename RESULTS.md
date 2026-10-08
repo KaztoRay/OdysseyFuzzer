@@ -206,4 +206,21 @@
 
 - `reproducers/unixsock-mutex-panic-20261008/standalone-shutdown.c`를 전용 Mac에서 `xcrun clang -std=c11 -O2 -g -Wall -Wextra -Werror`로 빌드했습니다. 소스 SHA-256은 `0258026d30753c4d42b236c6a3d6697e6cfb0c71b6a42f62bc5a2c1029c60bfa`, 실행 파일 SHA-256은 `10ed5c1131b779ed66e5042933bbd44f9704ae391ac299d6d56d37352647dfa1`입니다. 이 프로그램은 AF_UNIX 스트림 소켓에서 자기 끝점과 `/dev/null`의 `SCM_RIGHTS`를 보내고, 송신 끝점의 비차단 `recvmsg`가 `EAGAIN`인지 확인한 뒤 송신 끝점을 닫고 상대 끝점에 `shutdown(SHUT_RDWR)`를 호출합니다.
 - 일회 실행은 21:56:06 KST에 시작했고, 21:56:08.772408 KST에 같은 뮤텍스 패닉이 발생했습니다. 당시 태스크는 `odyssey-unixsock-standalone-shut`(PID 2031), 프로세스 가동 시간은 2.772636초였습니다. 보고서는 21:56:55 KST에 생성됐고 SHA-256은 `85395aa20c2ea31b76c34f2572f58df4356cfada42071cca432afe1f8bd3384f`입니다. 커널 UUID와 패닉 문구가 기존과 같고, 커널 슬라이드 제거 LR 프레임 22개가 열두 번째 보고서와 모두 일치합니다. 원본 증거는 전용 Mac의 `evidence/unixsock-standalone-2026-10-08-2153/`에 보존했고 로컬 증거는 Git에서 제외했습니다. 재부팅 뒤 stdout/stderr 파일은 남지 않았으며 패닉으로 반환 상태도 얻지 못했습니다.
-- 퍼저 프레임워크 없이 별도 C 프로그램으로 같은 패닉을 관찰했습니다. 확정된 보고서 열세 건은 하나의 내부 중복 묶음이며 열세 개의 취약점이 아닙니다. 보안 영향, Apple 바운티 적격성, 공개 문제와의 중복 여부 및 신규성은 미확정입니다.
+- 퍼저 프레임워크 없이 별도 C 프로그램으로 같은 패닉을 관찰했습니다. 이 시점까지 확인한 보고서 열세 건은 하나의 내부 중복 묶음이며 열세 개의 취약점이 아닙니다. 아래의 비관리자 계정 검사 전에는 해당 권한 수준에서의 도달 여부가 미확정이었습니다.
+
+## 2026-10-08: 비관리자 프로세스의 시스템 전체 가용성 영향 확인
+
+- 전용 Mac mini의 macOS 27.0.1 빌드 `26A434`에서 22:12:56 KST 사전 검사에 `System Integrity Protection status: enabled.`가 기록됐습니다. 동일한 단독 C 소스(SHA-256 `0258026d30753c4d42b236c6a3d6697e6cfb0c71b6a42f62bc5a2c1029c60bfa`)와 실행 파일(SHA-256 `10ed5c1131b779ed66e5042933bbd44f9704ae391ac299d6d56d37352647dfa1`)을 `sudo -u nobody`로 시작했습니다. `sudo`는 관리자 계정에서 시험 프로세스를 시작하는 데 사용됐습니다. 패닉 보고서의 `processByPid`는 실제 패닉 태스크 PID 1626의 UID와 GID를 각각 `4294967294`(`nobody`)로, 부모 PID 1578을 `sudo`로 기록합니다.
+- 실제 패닉은 **22:21:00.417981 KST**에 발생했고, 보고서는 나중인 22:21:36.86 KST에 생성됐습니다. 원본 SHA-256은 `2cea84045f94d0b06d1f7838726fbb992e3bf848f497a03f17da552984478adb`입니다. 앞선 보고서와 커널 UUID 및 `lock_mtx.c:165` 뮤텍스 문구가 같고, 커널 슬라이드 제거 LR 프레임 22개가 모두 일치합니다. 전용 Mac이 커널 패닉 뒤 재부팅했으므로 비관리자 프로세스에서 시작한 소켓 작업이 이 시험 환경의 **시스템 전체 가용성 중단**으로 이어졌음을 확인했습니다. stdout/stderr는 비어 있었고 반환 상태는 얻지 못했습니다.
+- 원본 보고서와 사전 검사, 실행 기록, 소스·바이너리 사본은 전용 Mac의 `evidence/unixsock-nobody-2026-10-08-xle2x433/`에 보존했습니다. 로컬 사본은 Git에서 제외한 `runs/unixsock-nobody-2026-10-08-xle2x433-evidence/`에 있습니다. 이 보고서를 더한 열네 건은 **하나의 내부 중복 묶음**으로 관리하며 별개의 취약점 열네 개로 세지 않습니다. 확인된 보안 영향은 이 빌드에서 비관리자 프로세스가 유발한 로컬 시스템 전체 서비스 거부입니다. 공개 이슈와의 중복 여부, 다른 빌드의 영향, 권한 상승·메모리 손상 같은 추가 악용 가능성 및 Apple 바운티 적격성은 미확정입니다.
+
+## 2026-10-08: 공개 XNU 코드로 좁힌 원인 가설
+
+- Apple의 공개 [XNU `uipc_socket.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/uipc_socket.c#L4209-L4303)에서 수신 큐를 비우는 `sorflush()`는 대기 중인 소켓 권한을 `dom_dispose`로 해제합니다. [AF_UNIX 코드](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/uipc_usrreq.c#L2626-L2716)는 그 권한의 파일 참조를 `unp_discard()`와 `fg_drop()`으로 내립니다. 송신 소켓 자신의 권한이 큐에 있고 원래 FD를 닫은 상태라면, 이 해제가 송신 소켓의 최종 종료와 상대 소켓 연결 해제로 이어져 이미 보유 중인 상대 소켓 잠금을 같은 스레드가 다시 획득하려 할 가능성이 있습니다. 공개 [`unp_disconnect()`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/uipc_usrreq.c#L1527-L1582)와 [뮤텍스 패닉 코드](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/kern/lock_mtx.c#L688-L700)는 관찰된 스택 및 문구와 부합합니다.
+- 이 코드는 공개 태그 `xnu-12377.121.6`이며 시험 장비의 `xnu-13432.1.9`와 같지 않습니다. 따라서 이는 원인 가설입니다. `SHUT_RD`와 `SHUT_WR`, 자기 소켓 권한의 유무, 송신 FD 닫기 여부를 각각 단발 실행으로 비교하고 새 보고서의 전체 스택을 확인해야 합니다. 현재 자료는 메모리 손상, 권한 상승 또는 제로데이를 입증하지 않습니다.
+
+## 2026-10-08: AF_UNIX 신규 입력의 자원 수명 순서 확장
+
+- 새 입력이 권한을 전달한 뒤 즉시 수신하는 경우 외에도, 권한이 대기 중인 동안 송신 또는 수신 소켓에 `shutdown()`을 호출하거나 수신 소켓을 닫는 순서를 생성하도록 했습니다. 보존된 `.case` 형식과 재생 의미는 변경하지 않았습니다. 기존에 확인한 `send`→송신 소켓 `close`→상대 소켓 `shutdown` 순서를 새 입력의 직접적인 고정 접두부로 넣지는 않았습니다.
+- 전용 Mac에서 수정 소스 SHA-256 `c0ef61aa1052daadf81f1d33f27c8f08e4d8e389d37301a3f5f77f12fff80825`를 빌드했고, 실행 파일 SHA-256은 `cf78a39d0f6cb2f35b8f20fb6e73ab3ea4018b0d9610bcc300ff1e27ec0b9f33`입니다. 그 실행 파일의 `selftest`는 통과했습니다. 이 변경의 퍼징 처리량이나 새로운 결함 탐지 여부는 아직 측정하지 않았습니다.
+- `standalone-shutdown-controls.c`도 전용 Mac에서 `-Werror`로 빌드했고, 인자 없이 실행했을 때 소켓을 열지 않고 사용법을 출력하며 종료 상태 2를 반환했습니다. 소스 SHA-256은 `32dac5b1ed6d2f17856fe58c1c1292f3becbeb4f049905ad093929cb9266a7e3`, 실행 파일 SHA-256은 `286c5b62962db928b598a3ae280639f201f5cc336e55a633d2213770d8067ee7`입니다. 실제 대조 입력은 아직 실행하지 않았습니다.
