@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Rotate through openable IOKit clients and reuse each target's saved corpus."""
 
+from __future__ import annotations
+
 import argparse
 from datetime import datetime, timezone
 import hashlib

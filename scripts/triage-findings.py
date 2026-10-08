@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import sys
 from datetime import datetime, timezone
 
 
@@ -241,6 +242,7 @@ def main() -> int:
     duplicate_reports = 0
     new_observations = 0
     skipped_reports = 0
+    incomplete_collections = 0
     for manifest_path in manifests(args.paths or [Path("runs")]):
         try:
             manifest_bytes = manifest_path.read_bytes()
@@ -248,6 +250,12 @@ def main() -> int:
         except (OSError, ValueError):
             skipped_reports += 1
             continue
+        if not isinstance(data, dict):
+            skipped_reports += 1
+            continue
+        collection_errors = data.get("collection_errors", [])
+        if not isinstance(collection_errors, list) or collection_errors:
+            incomplete_collections += 1
         run = data.get("run") or {}
         pending = data.get("last_pending_cases") or []
         attribution = data.get("attribution") or {}
@@ -363,9 +371,13 @@ def main() -> int:
                           "duplicate_reports_suppressed": duplicate_reports,
                           "new_run_observations": new_observations,
                           "skipped_reports": skipped_reports,
+                          "incomplete_collections": incomplete_collections,
                           "database": str(args.database)}, ensure_ascii=False))
+    if incomplete_collections:
+        print(f"{incomplete_collections} panic evidence collection(s) were incomplete; "
+              "inspect their immutable manifests", file=sys.stderr)
     db.close()
-    return 0
+    return 1 if incomplete_collections else 0
 
 
 if __name__ == "__main__":

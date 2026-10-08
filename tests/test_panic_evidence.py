@@ -93,13 +93,38 @@ class PanicEvidenceTests(unittest.TestCase):
                                     "--reports-dir", str(self.reports)],
                                    capture_output=True, text=True, check=False,
                                    timeout=30)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        self.assertIn("incomplete panic evidence collection", completed.stderr)
         manifest = json.loads((run / "panics/manifest.json").read_text())
         self.assertEqual(len(manifest["reports"]), 1)
         self.assertEqual(len(manifest["last_pending_cases"]), 0)
+        self.assertEqual(manifest["validation_status"], "incomplete_collection")
         self.assertEqual(len(manifest["collection_errors"]), 3)
         self.assertTrue(all("not a regular file" in error for error in
                             manifest["collection_errors"]))
+
+        database = self.base / "incomplete-findings.sqlite"
+        command = [sys.executable, str(TRIAGE), str(run),
+                   "--database", str(database)]
+        first = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(first.returncode, 1, first.stderr)
+        grouped = json.loads(first.stdout)
+        self.assertEqual(grouped["incomplete_collections"], 1)
+        self.assertEqual(len(grouped["new_findings"]), 1)
+        self.assertEqual(grouped["new_run_observations"], 1)
+
+        repeated = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(repeated.returncode, 1, repeated.stderr)
+        regrouped = json.loads(repeated.stdout)
+        self.assertEqual(regrouped["incomplete_collections"], 1)
+        self.assertEqual(regrouped["new_findings"], [])
+        self.assertEqual(regrouped["new_run_observations"], 0)
+
+        listed = subprocess.run([*command, "--list"], capture_output=True,
+                                text=True, check=False)
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        self.assertEqual(len(json.loads(listed.stdout)), 1)
+        self.assertIn("collection(s) were incomplete", listed.stderr)
 
     def test_existing_fifo_manifest_is_preserved_with_an_error_record(self) -> None:
         run = create_run(self.base, "fifo-manifest", self.now - 100)

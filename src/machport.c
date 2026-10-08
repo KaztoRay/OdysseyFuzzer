@@ -584,6 +584,14 @@ static void insert_send(port_state_t *state, result_t *r, unsigned index,
     r->inserted |= 1U << index;
 }
 
+static kern_return_t destruct_slot(const port_state_t *state,
+                                   const port_slot_t *slot) {
+    /* These receive rights are unguarded. Remove exactly the send user
+       references created by this slot as the receive right is destroyed. */
+    return mach_port_destruct(state->task, slot->name,
+                             -(mach_port_delta_t)slot->send_refs, 0);
+}
+
 static bool prepare_resources(port_state_t *state, result_t *r) {
     state->task = mach_task_self();
     port_slot_t *slot = &state->slots[0];
@@ -597,7 +605,7 @@ static bool prepare_resources(port_state_t *state, result_t *r) {
                                 MACH_MSG_TYPE_MAKE_SEND);
     if (kr != KERN_SUCCESS) {
         record_error(r, ACT_INSERT_SEND, kr);
-        mach_port_destroy(state->task, slot->name);
+        (void)destruct_slot(state, slot);
         slot->name = MACH_PORT_NULL; slot->live = false;
         return false;
     }
@@ -611,9 +619,8 @@ static bool release_resources(port_state_t *state, result_t *r) {
     for (unsigned i = 0; i < MAX_SLOTS; i++) {
         port_slot_t *slot = &state->slots[i];
         if (!slot->live) continue;
-        /* Destroying the receive right also releases queued OOL data and
-           every send reference still held under this name. */
-        kern_return_t kr = mach_port_destroy(state->task, slot->name);
+        /* Destruction releases queued OOL data and local send references. */
+        kern_return_t kr = destruct_slot(state, slot);
         if (kr != KERN_SUCCESS) {
             record_error(r, ACT_DESTROY, kr);
             ok = false;
@@ -894,7 +901,7 @@ static void do_destroy(port_state_t *state, const step_t *s, result_t *r,
     unsigned index = s->target % MAX_SLOTS;
     port_slot_t *slot = &state->slots[index];
     if (!slot->live) { r->lifecycle |= LIFE_SKIPPED_EMPTY; return; }
-    kern_return_t kr = mach_port_destroy(state->task, slot->name);
+    kern_return_t kr = destruct_slot(state, slot);
     if (kr != KERN_SUCCESS) { record_error(r, action, kr); return; }
     *slot = (port_slot_t){0};
     r->lifecycle |= LIFE_DESTROYED;
@@ -1154,6 +1161,31 @@ static void usage(FILE *out) {
         "of a saved case always follows that case's descriptor mode.\n");
 }
 
+static bool selftest_destruct_slot(void) {
+    port_state_t state = {.task=mach_task_self()};
+    port_slot_t *slot = &state.slots[0];
+    if (mach_port_allocate(state.task, MACH_PORT_RIGHT_RECEIVE,
+                           &slot->name) != KERN_SUCCESS) return false;
+    slot->live = true;
+    bool ok = true;
+    for (unsigned i = 0; i < 2; i++) {
+        if (mach_port_insert_right(state.task, slot->name, slot->name,
+                                   MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
+            ok = false;
+            break;
+        }
+        slot->send_refs++;
+    }
+    mach_port_urefs_t refs = 0;
+    if (ok) ok = mach_port_get_refs(state.task, slot->name,
+        MACH_PORT_RIGHT_SEND, &refs) == KERN_SUCCESS && refs == 2;
+    mach_port_t name = slot->name;
+    if (destruct_slot(&state, slot) != KERN_SUCCESS) return false;
+    if (ok) ok = mach_port_get_refs(state.task, name,
+        MACH_PORT_RIGHT_RECEIVE, &refs) == KERN_INVALID_NAME;
+    return ok;
+}
+
 static int selftest(bool allow_ool_ports) {
     char path[] = "/tmp/odyssey-machport-selftest.XXXXXX";
     if (!mkdtemp(path)) { perror("mkdtemp"); return 1; }
@@ -1171,6 +1203,7 @@ static int selftest(bool allow_ool_ports) {
     if (pending_fd >= 0 && close(pending_fd)) ok = false;
     if (ok) ok = read_case(pending, &loaded) &&
         memcmp(&tc, &loaded, sizeof(tc)) == 0;
+    if (ok) ok = selftest_destruct_slot();
     if (ok) {
         char symlink_path[PATH_MAX], fifo_path[PATH_MAX];
         ok = path_join(symlink_path, sizeof(symlink_path), path, "linked.case") &&

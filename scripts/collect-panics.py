@@ -13,6 +13,7 @@ from pathlib import Path
 import platform
 import stat
 import subprocess
+import sys
 import uuid
 
 
@@ -290,7 +291,8 @@ def main() -> None:
         "collection_id": collection_id,
         "run_id": run_id,
         "collected_at_utc": datetime.now(timezone.utc).isoformat(),
-        "validation_status": "unverified_candidate" if copied else "no_panic_report",
+        "validation_status": ("incomplete_collection" if errors else
+                              "unverified_candidate" if copied else "no_panic_report"),
         "attribution": {
             "status": "bounded_time_window" if until is not None else "unbounded_time_window",
             "start_utc": utc_timestamp(since),
@@ -315,7 +317,9 @@ def main() -> None:
         save_json(out_dir / "manifest.json", manifest, replace=True)
     print(f"reports={len(copied)} pending_cases={len(pending)} "
           f"manifest={collection_dir / 'manifest.json'} output={out_dir}")
-    if not alias_safe:
+    if errors:
+        print(f"incomplete panic evidence collection: {len(errors)} error(s); "
+              f"see {collection_dir / 'manifest.json'}", file=sys.stderr)
         raise SystemExit(1)
 
 

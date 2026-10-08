@@ -23,7 +23,7 @@
    are feedback only; neither is evidence of a security vulnerability. */
 #define CASE_VERSION 1U
 #define CASE_HEADER 32U
-#define MAX_INPUT 16384U
+#define IMAGEIO_MAX_INPUT 16384U
 #define MAX_CASES 2048U
 #define MAX_SEEDS 32U
 #define SEEN_SLOTS 8192U
@@ -35,7 +35,7 @@ typedef struct {
     uint8_t mode, seed;
     uint32_t size;
     uint64_t feedback;
-    uint8_t bytes[MAX_INPUT];
+    uint8_t bytes[IMAGEIO_MAX_INPUT];
 } image_case_t;
 
 typedef struct {
@@ -158,7 +158,7 @@ static bool valid_header(const uint8_t header[CASE_HEADER], image_case_t *tc) {
     tc->seed = header[6];
     tc->size = get32(header + 8);
     tc->feedback = get64(header + 16);
-    return tc->size > 0 && tc->size <= MAX_INPUT;
+    return tc->size > 0 && tc->size <= IMAGEIO_MAX_INPUT;
 }
 
 static bool read_all(int fd, void *buffer, size_t len) {
@@ -201,7 +201,7 @@ static bool read_case(const char *path, image_case_t *tc) {
     uint8_t header[CASE_HEADER];
     bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
         st.st_size > (off_t)CASE_HEADER &&
-        st.st_size <= (off_t)(CASE_HEADER + MAX_INPUT) &&
+        st.st_size <= (off_t)(CASE_HEADER + IMAGEIO_MAX_INPUT) &&
         read_all(fd, header, sizeof(header)) && valid_header(header, tc) &&
         st.st_size == (off_t)(CASE_HEADER + tc->size) &&
         read_all(fd, tc->bytes, tc->size) &&
@@ -417,7 +417,8 @@ static uint32_t get_be32(const uint8_t *p) {
 
 static bool png_chunk(image_case_t *tc, const char type[4],
                       const uint8_t *body, uint32_t size) {
-    if (size > MAX_INPUT - tc->size || 12 > MAX_INPUT - tc->size - size)
+    if (size > IMAGEIO_MAX_INPUT - tc->size ||
+        12 > IMAGEIO_MAX_INPUT - tc->size - size)
         return false;
     uint8_t *p = tc->bytes + tc->size;
     put_be32(p, size);
@@ -490,7 +491,7 @@ static bool encoded_seed(CFStringRef type) {
         CGImageDestinationAddImage(destination, image, NULL);
         if (CGImageDestinationFinalize(destination)) {
             CFIndex size = CFDataGetLength(output);
-            if (size > 0 && size <= MAX_INPUT && seed_count < MAX_SEEDS) {
+            if (size > 0 && size <= IMAGEIO_MAX_INPUT && seed_count < MAX_SEEDS) {
                 image_case_t tc = {0};
                 tc.mode = 2;
                 tc.seed = (uint8_t)seed_count;
@@ -540,7 +541,7 @@ static bool add_seed_file(const char *path) {
     struct stat st;
     image_case_t tc = {0};
     bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-        st.st_size > 0 && st.st_size <= MAX_INPUT;
+        st.st_size > 0 && st.st_size <= IMAGEIO_MAX_INPUT;
     if (ok) {
         tc.size = (uint32_t)st.st_size;
         tc.seed = (uint8_t)seed_count;
@@ -581,9 +582,10 @@ static void mutate(image_case_t *tc) {
             tc->bytes[at] = (uint8_t)rnd(256);
             break;
         case 3:
-            if (tc->size < MAX_INPUT) {
+            if (tc->size < IMAGEIO_MAX_INPUT) {
                 uint32_t n = 1 + rnd(16);
-                if (n > MAX_INPUT - tc->size) n = MAX_INPUT - tc->size;
+                if (n > IMAGEIO_MAX_INPUT - tc->size)
+                    n = IMAGEIO_MAX_INPUT - tc->size;
                 memmove(tc->bytes + at + n, tc->bytes + at, tc->size - at);
                 for (uint32_t j = 0; j < n; j++)
                     tc->bytes[at + j] = (uint8_t)rnd(256);
@@ -784,7 +786,7 @@ static observation_t observe(decoder_t *decoder, const image_case_t *tc) {
             CGImageRelease(image);
         }
     }
-    CGImageSourceRelease(source);
+    CFRelease(source);
     obs.feedback = observation_hash(&obs, tc);
     return obs;
 }

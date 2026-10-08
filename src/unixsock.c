@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -76,6 +77,7 @@ typedef struct {
     char workdir[PATH_MAX];
     uint64_t duration, iterations, seed;
     bool socket_rights;
+    bool fd_audit;
 } config_t;
 
 typedef struct {
@@ -96,6 +98,53 @@ static size_t corpus_count;
 static uint64_t input_seen[SEEN_SLOTS];
 static uint64_t feedback_seen[SEEN_SLOTS];
 static uint64_t feature_seen[SEEN_SLOTS];
+static bool fd_audit_enabled;
+static uint64_t fd_audit_checks;
+static uint64_t fd_recovery_cases;
+static uint64_t fd_recovered_total;
+static bool fd_first_recovery_reported;
+static uint64_t corpus_reobserved;
+static uint64_t corpus_changed;
+
+typedef struct {
+    uint8_t *open;
+    int limit;
+} fd_snapshot_t;
+
+static bool fd_is_open(int fd) {
+    int flags;
+    do { flags = fcntl(fd, F_GETFD); } while (flags < 0 && errno == EINTR);
+    return flags >= 0;
+}
+
+static bool take_fd_snapshot(fd_snapshot_t *snapshot) {
+    struct rlimit resource_limit;
+    if (getrlimit(RLIMIT_NOFILE, &resource_limit)) return false;
+    if (resource_limit.rlim_cur == 0 || resource_limit.rlim_cur > 65536) {
+        errno = ERANGE; return false;
+    }
+    int limit = (int)resource_limit.rlim_cur;
+    snapshot->open = malloc((size_t)limit);
+    if (!snapshot->open) return false;
+    snapshot->limit = limit;
+    for (int fd = 0; fd < limit; fd++)
+        snapshot->open[fd] = fd_is_open(fd);
+    return true;
+}
+
+static bool recover_new_fds(const fd_snapshot_t *snapshot,
+                            unsigned *recovered, int *first_fd) {
+    bool ok = true;
+    *recovered = 0;
+    *first_fd = -1;
+    for (int fd = 0; fd < snapshot->limit; fd++) {
+        if (snapshot->open[fd] || !fd_is_open(fd)) continue;
+        if (*first_fd < 0) *first_fd = fd;
+        if (close(fd) == 0) (*recovered)++;
+        else ok = false;
+    }
+    return ok;
+}
 
 static void on_signal(int sig) { (void)sig; stop_requested = 1; }
 
@@ -234,10 +283,32 @@ static bool make_dir(const char *path) {
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+static bool sync_directory(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    return ok;
+}
+
+static bool sync_workdir_parent(const char *workdir) {
+    char parent[PATH_MAX];
+    size_t len = strlen(workdir);
+    if (!len || len >= sizeof(parent)) return false;
+    memcpy(parent, workdir, len + 1);
+    while (len > 1 && parent[len - 1] == '/') parent[--len] = '\0';
+    char *slash = strrchr(parent, '/');
+    if (!slash) return sync_directory(".");
+    if (slash == parent) slash[1] = '\0';
+    else *slash = '\0';
+    return sync_directory(parent);
+}
+
 static bool prepare_workdir(const config_t *cfg) {
     char path[PATH_MAX];
-    return make_dir(cfg->workdir) &&
-        path_join(path, sizeof(path), cfg->workdir, "corpus") && make_dir(path);
+    return make_dir(cfg->workdir) && sync_workdir_parent(cfg->workdir) &&
+        path_join(path, sizeof(path), cfg->workdir, "corpus") &&
+        make_dir(path) && sync_directory(cfg->workdir);
 }
 
 static bool valid_case(const unixsock_case_t *tc) {
@@ -319,7 +390,14 @@ static bool write_run_marker(const config_t *cfg, const char *name, int status) 
                     (long long)time(NULL), cfg->seed,
                     CASE_VERSION, cfg->socket_rights ? 1U : 0U);
     else
-        n = dprintf(fd, "ended=%lld\nstatus=%d\n", (long long)time(NULL), status);
+        n = dprintf(fd, "ended=%lld\nstatus=%d\nfd_checks=%" PRIu64
+                    "\nfd_recovery_cases=%" PRIu64
+                    "\nfd_recovered_total=%" PRIu64
+                    "\ncorpus_reobserved=%" PRIu64
+                    "\ncorpus_changed=%" PRIu64 "\n",
+                    (long long)time(NULL), status, fd_audit_checks,
+                    fd_recovery_cases, fd_recovered_total,
+                    corpus_reobserved, corpus_changed);
     bool ok = n > 0 && fsync(fd) == 0;
     if (close(fd)) ok = false;
     if (ok) {
@@ -371,11 +449,16 @@ static bool append_case(const unixsock_case_t *tc) {
     return true;
 }
 
-static void load_corpus(const config_t *cfg) {
+static bool execute_case(unixsock_case_t *tc);
+
+static bool load_corpus(const config_t *cfg, int pending_fd) {
     char dirpath[PATH_MAX];
-    if (!path_join(dirpath, sizeof(dirpath), cfg->workdir, "corpus")) return;
+    if (!path_join(dirpath, sizeof(dirpath), cfg->workdir, "corpus")) {
+        errno = ENAMETOOLONG; return false;
+    }
     DIR *dir = opendir(dirpath);
-    if (!dir) return;
+    if (!dir) return false;
+    bool ok = true;
     struct dirent *ent;
     while ((ent = readdir(dir)) && corpus_count < MAX_CASES) {
         size_t len = strlen(ent->d_name);
@@ -383,22 +466,32 @@ static void load_corpus(const config_t *cfg) {
         char path[PATH_MAX];
         if (!path_join(path, sizeof(path), dirpath, ent->d_name)) continue;
         unixsock_case_t tc;
-        if (!read_case(path, &tc) ||
-            tc.feedback != feedback_hash(&tc.result, tc.version,
-                                         tc.reserved)) continue;
+        if (!read_case(path, &tc)) continue;
         uint64_t ih = input_hash(&tc);
         char expected[32];
         int n = snprintf(expected, sizeof(expected), "%016" PRIx64 ".case", ih);
         if (n < 0 || (size_t)n >= sizeof(expected) ||
             strcmp(ent->d_name, expected)) continue;
+        uint64_t saved_feedback = tc.feedback;
+        result_t saved_result = tc.result;
+        tc.feedback = 0;
+        memset(&tc.result, 0, sizeof(tc.result));
+        if ((pending_fd >= 0 && !write_pending(pending_fd, &tc)) ||
+            !execute_case(&tc)) { ok = false; break; }
+        corpus_reobserved++;
+        if (saved_feedback != tc.feedback ||
+            memcmp(&saved_result, &tc.result, sizeof(saved_result)) != 0)
+            corpus_changed++;
         if (seen_has(input_seen, ih) || seen_has(feedback_seen, tc.feedback)) continue;
-        if (append_case(&tc)) {
-            seen_add(input_seen, ih);
-            seen_add(feedback_seen, tc.feedback);
-            mark_features(&tc.result, tc.version, tc.reserved);
-        }
+        if (!append_case(&tc)) { ok = false; errno = ENOMEM; break; }
+        seen_add(input_seen, ih);
+        seen_add(feedback_seen, tc.feedback);
+        mark_features(&tc.result, tc.version, tc.reserved);
     }
+    int saved_errno = errno;
     closedir(dir);
+    if (!ok) errno = saved_errno;
+    return ok;
 }
 
 static void release_corpus(void) {
@@ -539,9 +632,9 @@ static void do_send(resources_t *r, const step_t *s, result_t *out,
 
 static unsigned close_received_rights(const control_t *control,
                                       const struct msghdr *msg,
-                                      size_t control_capacity) {
-    /* Check every length against the allocated buffer before reading rights.
-       Every received SCM_RIGHTS fd belongs to us and must be closed. */
+                                      size_t control_capacity, bool peek) {
+    /* Close visible non-PEEK rights, including a valid prefix when the kernel
+       reports a cmsg_len larger than the supplied control buffer. */
     unsigned rights_count = 0;
     size_t used = msg->msg_controllen < control_capacity ?
         msg->msg_controllen : control_capacity;
@@ -549,16 +642,20 @@ static unsigned close_received_rights(const control_t *control,
         const struct cmsghdr *hdr =
             (const struct cmsghdr *)(const void *)(control->bytes + offset);
         size_t length = hdr->cmsg_len;
-        if (length < CMSG_LEN(0) || length > used - offset) break;
+        if (length < CMSG_LEN(0) || used - offset < CMSG_LEN(0)) break;
         if (hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS) {
             size_t count = (length - CMSG_LEN(0)) / sizeof(int);
+            size_t visible = (used - offset - CMSG_LEN(0)) / sizeof(int);
+            if (count > visible) count = visible;
             for (size_t i = 0; i < count; i++) {
                 int fd;
                 memcpy(&fd, CMSG_DATA(hdr) + i * sizeof(int), sizeof(fd));
-                if (fd >= 0) close(fd);
+                /* XNU returns placeholder zeroes for MSG_PEEK rights. */
+                if (!peek && fd >= 0) close(fd);
                 rights_count++;
             }
         }
+        if (length > used - offset) break;
         size_t advance = CMSG_SPACE(length - CMSG_LEN(0));
         if (advance > used - offset) break;
         offset += advance;
@@ -581,7 +678,7 @@ static void drain_socket_rights(int fd) {
         ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT);
         if (n < 0) break;
         unsigned received = close_received_rights(&control, &msg,
-                                                  sizeof(control.bytes));
+                                                  sizeof(control.bytes), false);
         if (n == 0 && received == 0) break;
     }
 }
@@ -611,7 +708,8 @@ static void do_recv(resources_t *r, const step_t *s, result_t *out) {
     if (n == 0) out->recv_flags |= 1U << 2;
     out->transfer_classes |= 1U << (4 + (n == 0 ? 0 : n <= 8 ? 1 : n <= 32 ? 2 : 3));
     unsigned rights_count = close_received_rights(&control, &msg,
-                                                  control_capacity);
+                                                  control_capacity,
+                                                  (flags & MSG_PEEK) != 0);
     out->rights |= 1U << (rights_count > 6 ? 6 : rights_count);
 }
 
@@ -649,12 +747,16 @@ static void do_poll(resources_t *r, const step_t *s, result_t *out) {
 }
 
 static bool execute_case(unixsock_case_t *tc) {
+    fd_snapshot_t before = {0};
+    if (!take_fd_snapshot(&before)) return false;
+    fd_audit_checks++;
     resources_t r;
-    if (!prepare_resources(&r)) return false;
+    if (!prepare_resources(&r)) { free(before.open); return false; }
     memset(&tc->result, 0, sizeof(tc->result));
     bool legacy_case = tc->version == LEGACY_CASE_VERSION;
     bool socket_rights_mode = !legacy_case &&
         (tc->reserved & CASE_SOCKET_RIGHTS) != 0;
+    bool socket_rights_possible = legacy_case || socket_rights_mode;
     bool socket_rights_budget = socket_rights_mode;
     for (uint32_t i = 0; i < tc->step_count; i++) {
         const step_t *s = &tc->steps[i];
@@ -676,14 +778,14 @@ static bool execute_case(unixsock_case_t *tc) {
         }
         case ACT_CLOSE:
             if (r.sock[target] >= 0) {
-                if (socket_rights_mode) drain_socket_rights(r.sock[target]);
+                if (socket_rights_possible) drain_socket_rights(r.sock[target]);
                 close(r.sock[target]); r.sock[target] = -1;
                 tc->result.lifecycle |= LIFE_CLOSE_0 << target;
             } else record_error(&tc->result, ACT_CLOSE, EBADF);
             break;
         case ACT_RECREATE:
             for (unsigned j = 0; j < 2; j++) {
-                if (socket_rights_mode) drain_socket_rights(r.sock[j]);
+                if (socket_rights_possible) drain_socket_rights(r.sock[j]);
                 if (r.sock[j] >= 0) close(r.sock[j]);
                 r.sock[j] = -1;
             }
@@ -696,11 +798,27 @@ static bool execute_case(unixsock_case_t *tc) {
         default: break;
         }
     }
-    if (socket_rights_mode) {
+    if (socket_rights_possible) {
         drain_socket_rights(r.sock[0]);
         drain_socket_rights(r.sock[1]);
     }
     release_resources(&r);
+    unsigned recovered;
+    int first_fd;
+    bool recovered_ok = recover_new_fds(&before, &recovered, &first_fd);
+    free(before.open);
+    if (recovered || !recovered_ok) {
+        fd_recovery_cases++;
+        fd_recovered_total += recovered;
+        if (fd_audit_enabled || !fd_first_recovery_reported) {
+            fprintf(stderr, "unixsock fd-recovery input=%016" PRIx64
+                    " recovered=%u first_fd=%d cleanup=%s\n",
+                    input_hash(tc), recovered, first_fd,
+                    recovered_ok ? "ok" : "failed");
+            fd_first_recovery_reported = true;
+        }
+    }
+    if (!recovered_ok) { errno = EIO; return false; }
     tc->feedback = feedback_hash(&tc->result, tc->version, tc->reserved);
     return true;
 }
@@ -822,8 +940,8 @@ static void print_result(const unixsock_case_t *tc) {
 static void usage(FILE *out) {
     fprintf(out, "Usage:\n"
         "  odyssey-unixsock fuzz [--duration SECONDS] [--iterations N] "
-        "[--workdir DIR] [--seed N] [--socket-rights]\n"
-        "  odyssey-unixsock replay --case FILE [--workdir DIR]\n"
+        "[--workdir DIR] [--seed N] [--socket-rights] [--fd-audit]\n"
+        "  odyssey-unixsock replay --case FILE [--workdir DIR] [--fd-audit]\n"
         "  odyssey-unixsock selftest\n\n"
         "Defaults: duration 60 seconds, iterations unlimited, "
         "workdir runs/unixsock.\n"
@@ -850,6 +968,39 @@ static int selftest(void) {
     if (pending_fd >= 0 && close(pending_fd)) ok = false;
     if (ok) ok = read_case(pending, &loaded) &&
         memcmp(&tc, &loaded, sizeof(tc)) == 0;
+    if (ok) {
+        fd_snapshot_t before = {0};
+        ok = take_fd_snapshot(&before);
+        if (ok) {
+            int probe = open("/dev/null", O_RDONLY);
+            unsigned recovered = 0;
+            int first_fd = -1;
+            ok = probe >= 0 && recover_new_fds(&before, &recovered,
+                                                 &first_fd) &&
+                recovered == 1 && first_fd == probe && !fd_is_open(probe);
+            if (probe >= 0 && fd_is_open(probe)) close(probe);
+            free(before.open);
+        }
+    }
+    if (ok) {
+        control_t control = {0};
+        struct cmsghdr *hdr = (struct cmsghdr *)control.bytes;
+        hdr->cmsg_level = SOL_SOCKET;
+        hdr->cmsg_type = SCM_RIGHTS;
+        hdr->cmsg_len = CMSG_LEN(3 * sizeof(int));
+        int probe = open("/dev/null", O_RDONLY);
+        if (probe >= 0) memcpy(CMSG_DATA(hdr), &probe, sizeof(probe));
+        struct msghdr msg = {.msg_control=control.bytes,
+                             .msg_controllen=CMSG_SPACE(sizeof(int))};
+        if (probe < 0) ok = false;
+        if (ok) ok = close_received_rights(&control, &msg,
+                                           msg.msg_controllen, true) == 1 &&
+                     fd_is_open(probe);
+        if (ok) ok = close_received_rights(&control, &msg,
+                                           msg.msg_controllen, false) == 1 &&
+                     !fd_is_open(probe);
+        if (probe >= 0 && fd_is_open(probe)) close(probe);
+    }
     if (ok) {
         char fifo_path[PATH_MAX];
         bool created = path_join(fifo_path, sizeof(fifo_path), path,
@@ -917,8 +1068,27 @@ static int selftest(void) {
         ok = ok && rights[0] == 101 && rights[1] == 42;
     }
     if (ok) {
-        load_corpus(&cfg);
-        ok = corpus_count == 3 && seen_has(feedback_seen, tc.feedback) &&
+        unixsock_case_t stale = tc;
+        stale.result.errors ^= ERR_BADF;
+        stale.feedback = feedback_hash(&stale.result, stale.version,
+                                       stale.reserved);
+        char directory[PATH_MAX], stale_path[PATH_MAX], name[64];
+        int n = snprintf(name, sizeof(name), "%016" PRIx64 ".case",
+                         input_hash(&stale));
+        ok = n > 0 && (size_t)n < sizeof(name) &&
+            path_join(directory, sizeof(directory), path, "corpus") &&
+            path_join(stale_path, sizeof(stale_path), directory, name);
+        if (ok) {
+            int fd = open(stale_path, O_WRONLY | O_TRUNC);
+            ok = fd >= 0 && write_all(fd, &stale, sizeof(stale)) &&
+                fsync(fd) == 0;
+            if (fd >= 0 && close(fd)) ok = false;
+        }
+    }
+    if (ok) {
+        ok = load_corpus(&cfg, -1) && corpus_count == 3 &&
+            corpus_reobserved == 3 && corpus_changed >= 1 &&
+            seen_has(feedback_seen, tc.feedback) &&
             seen_has(feedback_seen, optin.feedback) &&
             seen_has(feedback_seen, legacy.feedback) &&
             seen_has(input_seen, input_hash(&tc)) &&
@@ -972,6 +1142,7 @@ int main(int argc, char **argv) {
         {"seed", required_argument, NULL, 's'},
         {"case", required_argument, NULL, 'c'},
         {"socket-rights", no_argument, NULL, 'r'},
+        {"fd-audit", no_argument, NULL, 'a'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
@@ -999,6 +1170,7 @@ int main(int argc, char **argv) {
         case 'r':
             if (!fuzz) { usage(stderr); return 2; }
             cfg.socket_rights = true; break;
+        case 'a': cfg.fd_audit = true; break;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
@@ -1011,6 +1183,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "provide a positive duration or iteration limit\n"); return 2;
     }
     if (!prepare_workdir(&cfg)) { perror("workdir"); return 1; }
+    fd_audit_enabled = cfg.fd_audit;
     signal(SIGPIPE, SIG_IGN);
     if (!fuzz) {
         unixsock_case_t tc;
@@ -1048,7 +1221,13 @@ int main(int argc, char **argv) {
     if (pending_fd < 0) {
         perror("pending case"); write_run_marker(&cfg, "run-end", 1); return 1;
     }
-    load_corpus(&cfg);
+    if (!load_corpus(&cfg, pending_fd)) {
+        perror("load corpus");
+        close(pending_fd);
+        write_run_marker(&cfg, "run-end", 1);
+        release_corpus();
+        return 1;
+    }
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     uint64_t executions = 0, discoveries = 0, skipped_non_novel = 0;
@@ -1092,9 +1271,15 @@ int main(int argc, char **argv) {
     uint64_t ms = elapsed_ms(&start);
     printf("executions=%" PRIu64 " discoveries=%" PRIu64
            " skipped_non_novel=%" PRIu64 " corpus=%zu elapsed_ms=%" PRIu64
-           " calls_per_second=%.1f seed=%" PRIu64 "\n",
+           " calls_per_second=%.1f seed=%" PRIu64
+           " fd_checks=%" PRIu64 " fd_recovery_cases=%" PRIu64
+           " fd_recovered_total=%" PRIu64
+           " corpus_reobserved=%" PRIu64
+           " corpus_changed=%" PRIu64 "\n",
            executions, discoveries, skipped_non_novel, corpus_count, ms,
-           ms ? (double)executions * 1000.0 / (double)ms : 0.0, cfg.seed);
+           ms ? (double)executions * 1000.0 / (double)ms : 0.0, cfg.seed,
+           fd_audit_checks, fd_recovery_cases, fd_recovered_total,
+           corpus_reobserved, corpus_changed);
     if (close(pending_fd)) status = 1;
     release_corpus();
     if (!write_run_marker(&cfg, "run-end", status)) {

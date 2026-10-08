@@ -10,7 +10,7 @@ Apple Security Bounty의 분류 및 제출 증빙과의 관계는 [BOUNTY.md](BO
 
 ## 빌드와 점검
 
-macOS와 Xcode Command Line Tools가 필요합니다. 빌드, 점검, 재실행, 퍼징은 로컬 PC가 아닌 전용 테스트 Mac에 SSH로 접속해 실행하세요.
+macOS와 Xcode Command Line Tools가 필요합니다. 빌드, 점검, 재실행, 퍼징은 로컬 PC가 아닌 전용 테스트 Mac에 SSH로 접속해 실행하세요. 해당 Mac(macOS 27.0.1, 빌드 `26A434`)에서 실행 대상 11개 모두 빌드와 자체 검사를 통과했고 Python 단위 테스트 81개도 통과했습니다.
 
 ```sh
 make test
@@ -93,7 +93,7 @@ python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.t
 
 AF_UNIX 소켓 퍼저는 크기를 제한한 비차단 스트림·데이터그램 소켓 쌍을 사용합니다. `SCM_RIGHTS` 파일 디스크립터 전달을 포함한 `sendmsg`/`recvmsg`, 소켓 옵션, 종료·닫기, 소켓 쌍 재생성, 대기 시간이 0인 `poll`을 조합합니다. 사례 하나는 256바이트, 최대 24단계입니다. 소켓 경로나 네트워크 상대를 바인딩하지 않습니다. 매 실행 전에 직전 입력을 `pending-unixsock-<PID>.case`에 저장하고 관찰 가능한 새 특징이 있는 사례를 보관합니다. 퍼징 실행마다 새 작업 디렉터리를 사용하세요. 재실행 결과에는 저장 피드백의 유효성과 현재 결과와의 일치 여부를 표시합니다. 불일치는 상태 3으로 종료하고, 피드백이 없는 직전 입력은 `unavailable`로 표시합니다. 일반 파일이 아닌 사례나 심볼릭 링크는 거부합니다.
 
-새 v2 사례가 `SCM_RIGHTS`를 보낼 때는 기본적으로 `/dev/null` 파일 디스크립터를 전달합니다. `--socket-rights`를 지정하면 생성 사례 하나에서 살아 있는 소켓 끝점 최대 하나를 `SCM_RIGHTS`로 전달할 수 있습니다. 이 선택은 사례에 기록되어 재실행에도 적용됩니다. 기존 v1 사례는 원래 재실행 동작을 유지합니다. 전용 Mac이 오프라인이므로 새 v2 모드는 아직 SSH에서 빌드하거나 테스트하지 못했습니다.
+새 v2 사례가 `SCM_RIGHTS`를 보낼 때는 기본적으로 `/dev/null` 파일 디스크립터를 전달합니다. `--socket-rights`를 지정하면 생성 사례 하나에서 살아 있는 소켓 끝점 최대 하나를 `SCM_RIGHTS`로 전달할 수 있습니다. 이 선택은 사례에 기록되어 재실행에도 적용됩니다. 기존 v1 사례는 원래 재실행 동작을 유지합니다. FD 정리 수정 전 기본 v2 실행은 669번째 사례에서 `EMFILE`로 중단됐고, 저장된 직전 입력은 정상 재실행됐습니다. 수정 후 같은 시드로 기본 모드 1,000건을 초당 2,652.5건, `--socket-rights` 모드 1,000건을 초당 2,638.5건 처리했습니다. 두 실행 모두 `fd_recovered_total=400`, `fd_recovery_cases=256`을 기록했고 새 패닉 리포트는 없었습니다.
 
 ```sh
 ./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
@@ -108,9 +108,11 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
   --workdir runs/unixsock-next
 ```
 
-원격 빌드와 자체 검사, 코퍼스 도구의 Python 검사 8개는 통과했습니다. 첫 1,000건 UNIX 소켓 스모크 검사 직후 전용 Mac이 응답하지 않아 해당 검사의 결과와 관련 패닉 여부는 조사 중입니다. 이를 성공한 스모크 검사나 취약점 증거로 해석하지 마세요.
+앞서 계획한 1,000건 UNIX 소켓 스모크 시도 중이나 직후에 Mac의 응답이 끊겼으며, 완료 여부는 알 수 없습니다. 원래 입력이 남아 있지 않아 나중에 확인한 과거 패닉 보고서를 특정 사례에 연결하거나 재현된 취약점으로 판정할 수 없습니다.
 
-실험 단계의 Mach 포트 퍼저는 자기 태스크에 할당한 수신·전송 권한으로 상태 전이를 시험합니다. 단계별로 권한을 할당·삽입·해제·파괴·재생성하고, 크기를 제한한 인라인 데이터, 외부 메모리(OOL), 포트 설명자 메시지를 보내고 받으며, 큐 한도를 설정하고 참조 수를 조회합니다. `--ool-ports`를 퍼징 실행에 추가하면 자기 태스크에서 만든 포트 이름을 최대 2개 담은 OOL 포트 배열 메시지도 생성합니다. 이 모드의 자체 검사는 `selftest --ool-ports`로 별도 실행하며, 대상이 배열을 거부하면 송수신 경로를 검증하지 못했다고 표시합니다. 재실행은 사례에 저장된 모드를 따릅니다. 포트 슬롯은 최대 8개이고, 사례는 256바이트에 최대 24단계입니다. 송수신 대기 시간은 0이며 사례마다 포트를 정리합니다. 다른 태스크의 포트에는 접근하지 않습니다. 전용 Mac이 오프라인이므로 새 v2 설명자 모드는 아직 SSH에서 빌드하거나 테스트하지 못했습니다.
+이후 시드 `20261008195959`로 `--socket-rights` 20,000건을 실행하던 중 2026-10-08 19:06:53 KST에 `odyssey-unixsock`(PID 2820) 태스크의 새 커널 패닉이 발생했습니다. `lock_mtx.c:165` 메시지가 이전 보고서와 같고 백트레이스도 거의 같았습니다. 재부팅 뒤 실행 디렉터리와 직전 입력이 남지 않아 정확한 입력, 재현성, 보안 영향은 미확정입니다. 이제 소스는 작업 디렉터리의 부모 디렉터리를 동기화하고 FD 정리 횟수를 기록합니다. 내구성 있는 실행 디렉터리에서 같은 시드로 재실행을 시작했지만 현재 Mac에 연결할 수 없어 결과를 기다리고 있습니다. 자세한 내용은 [RESULTS.md](RESULTS.md)에 기록했습니다.
+
+실험 단계의 Mach 포트 퍼저는 자기 태스크에 할당한 수신·전송 권한으로 상태 전이를 시험합니다. 단계별로 권한을 할당·삽입·해제·파괴·재생성하고, 크기를 제한한 인라인 데이터, 외부 메모리(OOL), 포트 설명자 메시지를 보내고 받으며, 큐 한도를 설정하고 참조 수를 조회합니다. `--ool-ports`를 퍼징 실행에 추가하면 자기 태스크에서 만든 포트 이름을 최대 2개 담은 OOL 포트 배열 메시지도 생성합니다. 이 모드의 자체 검사는 `selftest --ool-ports`로 별도 실행하며, 대상이 배열을 거부하면 송수신 경로를 검증하지 못했다고 표시합니다. 재실행은 사례에 저장된 모드를 따릅니다. 포트 슬롯은 최대 8개이고, 사례는 256바이트에 최대 24단계입니다. 송수신 대기 시간은 0이며 사례마다 포트를 정리합니다. 다른 태스크의 포트에는 접근하지 않습니다. 전용 Mac에서 빌드와 자체 검사를 통과했고, 기본 모드 1,000건과 OOL 포트 모드 1,000건을 새 패닉 리포트 없이 완료했습니다.
 
 실행마다 새 작업 디렉터리를 사용하세요. 퍼저는 각 사례 실행 전에 `pending-machport-<PID>.case`를 쓰고 관찰 가능한 새 특징이 있는 사례를 `workdir/corpus/`에 보관합니다. 기본값 `--checkpoint-every 1`은 사례마다 직전 입력 파일을 디스크에 동기화합니다. 64 또는 256처럼 값을 높이면 처리량이 늘 수 있지만, 패닉으로 실행이 끊길 때 마지막 입력을 잃을 수 있습니다. 재실행 시 저장된 피드백과 새 피드백을 비교해 일치 여부를 출력하며, 기록된 피드백이 없는 직전 입력은 `match=unavailable`로 표시합니다.
 
@@ -192,13 +194,13 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
   --workdir runs/AppleM2ScalerCSCDriver-output
 ```
 
-전용 테스트 Mac이 오프라인 상태이므로 이 옵션의 원격 빌드와 검증은 아직 완료되지 않았습니다. 서로 다른 출력이나 반복 확인된 출력만으로 취약점을 입증할 수는 없습니다.
+전용 Mac에서 빌드와 자체 검사를 통과했고, 저장된 출력 사례 1개를 재실행해 피드백 일치를 확인했습니다. 서로 다른 출력이나 반복 확인된 출력만으로 취약점을 입증할 수는 없습니다.
 
 캠페인 전체에서 출력 피드백을 사용하려면 `scripts/campaign.py`에 `--output-feedback-all`을 전달합니다. 각 대상 실행에 같은 옵션이 전달되며, 한 셀렉터를 강제로 우선하지 않습니다. 요약에는 `output_mode=all`, 확인을 시도한 셀렉터 수, 출력 코퍼스에 포함된 셀렉터 수와 셀렉터별 상한이 표시됩니다.
 
 ### 적응형 셀렉터 선택
 
-범용 IOKit 퍼저에 `--adaptive-selectors`를 지정하면 성공 호출이나 새로운 상태·확인된 출력 피드백을 낸 셀렉터에 더 많은 호출을 배분합니다. 시작할 때 기존 코퍼스 결과를 읽고 실행 중 셀렉터별 통계를 제한된 범위에서 갱신합니다. 각 워커의 최종 입력 다섯 개 중 하나는 설정된 전체 셀렉터 범위에서 균등하게 골라, 셀렉터 파일 밖도 계속 탐색합니다. 옵션을 지정하지 않은 기본 선택 방식은 유지됩니다. `scripts/campaign.py`도 같은 옵션을 각 대상 실행에 전달합니다. 이 변경은 소스만 작성했으며 전용 Mac에서 빌드, 성능 측정, 실행 검증을 아직 하지 않았습니다.
+범용 IOKit 퍼저에 `--adaptive-selectors`를 지정하면 성공 호출이나 새로운 상태·확인된 출력 피드백을 낸 셀렉터에 더 많은 호출을 배분합니다. 시작할 때 기존 코퍼스 결과를 읽고 실행 중 셀렉터별 통계를 제한된 범위에서 갱신합니다. 각 워커의 최종 입력 다섯 개 중 하나는 설정된 전체 셀렉터 범위에서 균등하게 골라, 셀렉터 파일 밖도 계속 탐색합니다. 옵션을 지정하지 않은 기본 선택 방식은 유지됩니다. `scripts/campaign.py`도 같은 옵션을 각 대상 실행에 전달합니다. 전용 Mac에서 빌드와 자체 검사를 통과했지만, 통제된 조건의 성능 비교는 아직 하지 않았습니다.
 
 `--adaptive-selectors`를 끈 경우에는 워커별 64칸의 정확한 상태 피드백 키 캐시도 사용합니다. 공유 코퍼스에 이미 기록된 키가 캐시에 있으면 공유 잠금을 거치지 않으며, 건수는 요약의 `status_cache_hits`에 표시됩니다. 이 변경의 처리량 향상은 아직 측정하지 않았습니다.
 
@@ -252,13 +254,15 @@ python3 scripts/triage-userland.py runs --list
 python3 scripts/collect-panics.py runs/IOHIDSystem-1
 ```
 
-해당 실행의 `.panic` 리포트, 이름이 `Kernel-`, `Kernel_`, `panic-`, `panic_`으로 시작하는 `.ips` 리포트와 각 워커의 마지막 입력을 `runs/IOHIDSystem-1/panics/`에 복사합니다. 수집마다 `panics/collections/` 아래에 변경하지 않는 매니페스트를 남기고, 이전 도구를 위해 `panics/manifest.json`에는 최신 결과의 사본을 둡니다. 시작·종료 기록이 있으면 그 사이의 리포트만 연결하며 종료 기록이 없으면 실행과의 연관성이 불확실하다고 표시합니다. 동일한 원본 리포트는 SHA-256으로 식별하되 어느 실행에서 관찰됐는지도 별도로 남깁니다. 패닉 리포트가 없으면 매니페스트 상태는 `no_panic_report`입니다. macOS가 다른 형식으로 저장한 리포트는 원본을 별도로 보관하세요.
+해당 실행의 `.panic` 리포트, 이름이 `Kernel-`, `Kernel_`, `panic-`, `panic_`으로 시작하는 `.ips` 리포트와 각 워커의 마지막 입력을 `runs/IOHIDSystem-1/panics/`에 복사합니다. 수집마다 `panics/collections/` 아래에 변경하지 않는 매니페스트를 남기고, 이전 도구를 위해 `panics/manifest.json`에는 최신 결과의 사본을 둡니다. 시작·종료 기록이 있으면 그 사이의 리포트만 연결하며 종료 기록이 없으면 실행과의 연관성이 불확실하다고 표시합니다. 동일한 원본 리포트는 SHA-256으로 식별하되 어느 실행에서 관찰됐는지도 별도로 남깁니다. 수집이 완전하고 패닉 리포트가 없을 때만 상태가 `no_panic_report`입니다. 수집 오류가 있으면 `incomplete_collection`으로 기록하고 수집기와 분류 도구가 실패 상태를 반환하며 복사된 증거는 보존합니다. macOS가 다른 형식으로 저장한 리포트는 원본을 별도로 보관하세요.
 
 수집된 리포트의 중복 그룹을 보려면 `python3 scripts/triage-findings.py runs --list`를 실행합니다. 처음 등장한 그룹만 보려면 `--list` 없이 실행합니다. 이미 처리한 원본 로그는 다시 발견으로 세지 않으며, 근거가 부족한 패닉은 다른 원인을 합쳐 버리지 않도록 정확한 원본만 중복 처리합니다.
 
 ## 공개 취약점 회귀 실행
 
-`known/known_issues.json`에는 공개된 취약점 경로 네 건을 기록합니다. IOSurface 동시 호출(`CVE-2024-44285`), AF_UNIX 데이터그램(`CVE-2024-27815`), AppleKeyStore 연결 수명 경합(`CVE-2026-20637`), AIO/kqueue 저장 데이터의 정보 노출 경로(`CVE-2026-84530`)입니다. [Apple은 마지막 문제를 macOS Tahoe 26.7 보안 업데이트에 기록했습니다](https://support.apple.com/en-us/149042). `build/known-84530`은 최대 5초간 실행하며 민감한 원본 값 대신 `candidate|not_observed|unavailable` 관찰 결과만 출력합니다. 후보는 미검증 상태입니다. 실행 시간과 호출 수가 제한된 탐침이며, 기존 취약점 전체를 다루지는 않습니다. 전용 Mac이 복구되면 SSH에서만 빌드하고 실행하세요.
+`known/known_issues.json`에는 공개된 취약점 경로 네 건을 기록합니다. IOSurface 동시 호출(`CVE-2024-44285`), AF_UNIX 데이터그램(`CVE-2024-27815`), AppleKeyStore 연결 수명 경합(`CVE-2026-20637`), AIO/kqueue 저장 데이터의 정보 노출 경로(`CVE-2026-84530`)입니다. [Apple은 마지막 문제를 macOS Tahoe 26.7 보안 업데이트에 기록했습니다](https://support.apple.com/en-us/149042). `build/known-84530`은 최대 5초간 실행하며 민감한 원본 값 대신 `candidate|not_observed|unavailable` 관찰 결과만 출력합니다. 후보는 미검증 상태입니다. 실행 시간과 호출 수가 제한된 탐침이며, 기존 취약점 전체를 다루지는 않습니다. 현재 실행 파일은 전용 Mac에서 빌드와 자체 검사를 통과했습니다. macOS 27.0.1에서 제한된 배치를 실행해 IOSurface 공개 경로만 호출했고, 나머지 세 경로는 문서화된 검증 환경 범위 밖이거나 범위가 명시되지 않아 건너뛰었습니다.
+
+`runs/validation-known-batch.k7Q2C0`의 제한된 배치에서 `CVE-2024-44285` 공개 경로를 271ms 동안 200,000회 호출했습니다. 모두 성공 반환했지만 새 패닉 리포트는 0건이며 상태는 `not_reproduced_in_this_run`입니다. 나머지 세 경로는 `skipped_outside_verified_environment`였습니다. 성공 반환은 취약점 재현을 뜻하지 않습니다.
 
 ```sh
 make test
@@ -276,9 +280,9 @@ python3 scripts/known-regression.py run-all --duration 5 \
   --workdir runs/known/batch-001 --resume
 ```
 
-`run-all`은 사례에 공개 재현이 검증된 아키텍처와 OS 범위가 있을 때 이를 확인하고, 범위를 벗어난 사례는 건너뜁니다. 배치의 `summary.json`과 실행된 사례별 증거 디렉터리·`result.json`을 남깁니다. 이어서 실행할 때 중단 중이던 사례는 재실행하지 않고 미검증 증거로 보존합니다. AF_UNIX 공개 재현은 x86_64 Sonoma 14.2–14.4에서, AppleKeyStore 공개 시험은 arm64 macOS 26.1–26.2에서만 검증됐습니다. 기존에 프로파일한 arm64 macOS 27.0.1 장비에서는 둘 다 건너뜁니다. [AIO/kqueue의 공개 macOS 코드](https://github.com/vschko/CaseStudies/blob/main/CVE-2026-84530/poc-macos.c)는 검증된 Mac 빌드나 아키텍처를 밝히지 않아 해당 결과 차단 탐침은 배치에서 건너뜁니다. 해당 사례를 의도적으로 단독 실행하려면 `--allow-outside-verified-environment`가 필요합니다.
+`run-all`은 사례에 공개 재현이 검증된 아키텍처와 OS 범위가 있을 때 이를 확인하고, 범위를 벗어난 사례는 건너뜁니다. 배치의 `summary.json`과 실행된 사례별 증거 디렉터리·`result.json`을 남깁니다. 이어서 실행할 때 중단 중이던 사례는 재실행하지 않고 미검증 증거로 보존합니다. AF_UNIX 공개 재현은 x86_64 Sonoma 14.2–14.4에서, AppleKeyStore 공개 시험은 arm64 macOS 26.1–26.2에서만 검증됐습니다. arm64 macOS 27.0.1 장비에서는 이번 배치에서 둘 다 건너뛰었습니다. [AIO/kqueue의 공개 macOS 코드](https://github.com/vschko/CaseStudies/blob/main/CVE-2026-84530/poc-macos.c)는 검증된 Mac 빌드나 아키텍처를 밝히지 않아 해당 결과 차단 탐침은 배치에서 건너뜁니다. 해당 사례를 의도적으로 단독 실행하려면 `--allow-outside-verified-environment`가 필요합니다.
 
-`not_reproduced_in_this_run`은 해당 실행에서 패닉 리포트를 관찰하지 못했다는 뜻입니다. 리포트가 나오면 `unverified_panic_candidate`로 기록합니다. AIO/kqueue 탐침에서는 패닉 리포트가 없을 때 `candidate`, `unavailable`, `not_observed`가 각각 `unverified_disclosure_candidate`, `oracle_unavailable`, `not_reproduced_in_this_run`으로 기록됩니다. 이 결과만으로 CVE 일치를 판정할 수 없습니다. 분류기는 실행 시간 범위가 확정되고 카탈로그에서 검토한 패닉 문구가 정확히 일치할 때만 기존 CVE를 연결합니다. 현재 그런 검토된 서명은 없습니다. 일반적인 오류는 원본 리포트가 정확히 같을 때만 중복 처리하고, 서로 다른 리포트는 특징적인 패닉 문구와 커널 확장 정보가 함께 일치해야 묶습니다. 취약점 주장 전 전체 리포트, OS 버전, 재현 경로를 확인해야 합니다. 배치 실행기와 AF_UNIX·AppleKeyStore·AIO/kqueue 탐침은 전용 Mac에서의 빌드와 실행 검증을 기다리고 있습니다.
+`not_reproduced_in_this_run`은 해당 실행에서 패닉 리포트를 관찰하지 못했다는 뜻입니다. 리포트가 나오면 `unverified_panic_candidate`로 기록합니다. AIO/kqueue 탐침에서는 패닉 리포트가 없을 때 `candidate`, `unavailable`, `not_observed`가 각각 `unverified_disclosure_candidate`, `oracle_unavailable`, `not_reproduced_in_this_run`으로 기록됩니다. 이 결과만으로 CVE 일치를 판정할 수 없습니다. 분류기는 실행 시간 범위가 확정되고 카탈로그에서 검토한 패닉 문구가 정확히 일치할 때만 기존 CVE를 연결합니다. 현재 그런 검토된 서명은 없습니다. 일반적인 오류는 원본 리포트가 정확히 같을 때만 중복 처리하고, 서로 다른 리포트는 특징적인 패닉 문구와 커널 확장 정보가 함께 일치해야 묶습니다. 취약점 주장 전 전체 리포트, OS 버전, 재현 경로를 확인해야 합니다. 전용 Mac에서 배치를 완료했으며, AF_UNIX·AppleKeyStore·AIO/kqueue 탐침은 해당 장비에서 건너뛰어 실제 호출 검사는 하지 않았습니다.
 
 ## 원격 스모크 테스트
 
