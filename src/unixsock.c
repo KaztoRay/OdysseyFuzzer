@@ -32,6 +32,8 @@
 #define CASE_SOCKET_RIGHTS 1U
 #define VERSION_HASH_TAG UINT64_C(0x51a7456d43ca2b8e)
 #define MODE_HASH_TAG UINT64_C(0x71794b757f6f3ea9)
+#define CASE_GATE_HEADER_BYTES 20U
+#define CASE_GATE_MAGIC "ODG1"
 
 enum {
     ACT_SEND, ACT_RECV, ACT_SETOPT, ACT_GETOPT, ACT_SHUTDOWN,
@@ -78,6 +80,7 @@ typedef struct {
     uint64_t duration, iterations, seed;
     bool socket_rights;
     bool fd_audit;
+    bool case_gate_stdio;
 } config_t;
 
 typedef struct {
@@ -105,6 +108,8 @@ static uint64_t fd_recovered_total;
 static bool fd_first_recovery_reported;
 static uint64_t corpus_reobserved;
 static uint64_t corpus_changed;
+static bool case_gate_enabled;
+static uint64_t case_gate_sequence;
 
 typedef struct {
     uint8_t *open;
@@ -350,6 +355,67 @@ static bool write_all(int fd, const void *data, size_t len) {
     return true;
 }
 
+/* The stdio gate is deliberately synchronous.  A case cannot reach the
+   kernel until a separate receiver has durably stored its exact 256 bytes
+   and replied with the matching sequence number.  All diagnostics use
+   stderr while the gate owns stdout. */
+static void gate_put_u64(uint8_t *out, uint64_t value) {
+    for (unsigned i = 0; i < 8; i++)
+        out[i] = (uint8_t)(value >> (56U - 8U * i));
+}
+
+static void gate_put_u32(uint8_t *out, uint32_t value) {
+    for (unsigned i = 0; i < 4; i++)
+        out[i] = (uint8_t)(value >> (24U - 8U * i));
+}
+
+static bool gate_read_all(void *buffer, size_t len) {
+    uint8_t *out = buffer;
+    while (len) {
+        ssize_t n = read(STDIN_FILENO, out, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (!n) errno = ECONNRESET;
+            return false;
+        }
+        out += n; len -= (size_t)n;
+    }
+    return true;
+}
+
+static void gate_header(uint8_t out[CASE_GATE_HEADER_BYTES], uint8_t type,
+                        uint8_t flags, uint64_t sequence, uint32_t length) {
+    memcpy(out, CASE_GATE_MAGIC, 4);
+    out[4] = type;
+    out[5] = flags;
+    out[6] = out[7] = 0;
+    gate_put_u64(out + 8, sequence);
+    gate_put_u32(out + 16, length);
+}
+
+static bool gate_send(uint8_t type, uint8_t flags, uint64_t sequence,
+                      const void *payload, uint32_t length) {
+    uint8_t header[CASE_GATE_HEADER_BYTES];
+    gate_header(header, type, flags, sequence, length);
+    if (!write_all(STDOUT_FILENO, header, sizeof(header)) ||
+        (length && !write_all(STDOUT_FILENO, payload, length))) {
+        if (!errno) errno = EPIPE;
+        return false;
+    }
+    return true;
+}
+
+static bool gate_wait_ack(uint64_t sequence) {
+    uint8_t ack[CASE_GATE_HEADER_BYTES], expected[CASE_GATE_HEADER_BYTES];
+    gate_header(expected, 'A', 0, sequence, 0);
+    if (!gate_read_all(ack, sizeof(ack))) return false;
+    if (memcmp(ack, expected, sizeof(ack))) {
+        errno = EPROTO;
+        return false;
+    }
+    return true;
+}
+
 static int create_pending(const config_t *cfg, char *path, size_t cap) {
     char name[80];
     int n = snprintf(name, sizeof(name), "pending-unixsock-%ld.case", (long)getpid());
@@ -386,9 +452,10 @@ static bool write_run_marker(const config_t *cfg, const char *name, int status) 
     if (!strcmp(name, "run-start"))
         n = dprintf(fd, "class=UnixSocketPublicAPI\nname=unixsock\ntype=0\n"
                      "started=%lld\nseed=%" PRIu64
-                     "\ncase_version=%u\nsocket_rights=%u\n",
+                     "\ncase_version=%u\nsocket_rights=%u\ncase_gate=%u\n",
                     (long long)time(NULL), cfg->seed,
-                    CASE_VERSION, cfg->socket_rights ? 1U : 0U);
+                    CASE_VERSION, cfg->socket_rights ? 1U : 0U,
+                    cfg->case_gate_stdio ? 1U : 0U);
     else
         n = dprintf(fd, "ended=%lld\nstatus=%d\nfd_checks=%" PRIu64
                     "\nfd_recovery_cases=%" PRIu64
@@ -451,6 +518,19 @@ static bool append_case(const unixsock_case_t *tc) {
 
 static bool execute_case(unixsock_case_t *tc);
 
+static bool execute_case_gated(unixsock_case_t *tc) {
+    if (!case_gate_enabled) return execute_case(tc);
+    if (case_gate_sequence == UINT64_MAX) { errno = EOVERFLOW; return false; }
+    uint64_t sequence = ++case_gate_sequence;
+    if (!gate_send('C', 0, sequence, tc, sizeof(*tc)) ||
+        !gate_wait_ack(sequence)) return false;
+    bool ok = execute_case(tc);
+    int execution_errno = errno;
+    if (!gate_send('D', ok ? 0 : 1, sequence, NULL, 0)) return false;
+    errno = execution_errno;
+    return ok;
+}
+
 static bool load_corpus(const config_t *cfg, int pending_fd) {
     char dirpath[PATH_MAX];
     if (!path_join(dirpath, sizeof(dirpath), cfg->workdir, "corpus")) {
@@ -477,7 +557,7 @@ static bool load_corpus(const config_t *cfg, int pending_fd) {
         tc.feedback = 0;
         memset(&tc.result, 0, sizeof(tc.result));
         if ((pending_fd >= 0 && !write_pending(pending_fd, &tc)) ||
-            !execute_case(&tc)) { ok = false; break; }
+            !execute_case_gated(&tc)) { ok = false; break; }
         corpus_reobserved++;
         if (saved_feedback != tc.feedback ||
             memcmp(&saved_result, &tc.result, sizeof(saved_result)) != 0)
@@ -940,7 +1020,8 @@ static void print_result(const unixsock_case_t *tc) {
 static void usage(FILE *out) {
     fprintf(out, "Usage:\n"
         "  odyssey-unixsock fuzz [--duration SECONDS] [--iterations N] "
-        "[--workdir DIR] [--seed N] [--socket-rights] [--fd-audit]\n"
+        "[--workdir DIR] [--seed N] [--socket-rights] [--fd-audit] "
+        "[--case-gate-stdio]\n"
         "  odyssey-unixsock replay --case FILE [--workdir DIR] [--fd-audit]\n"
         "  odyssey-unixsock selftest\n\n"
         "Defaults: duration 60 seconds, iterations unlimited, "
@@ -949,7 +1030,9 @@ static void usage(FILE *out) {
         "permits one socket endpoint right per v2 case.\n"
         "Replay honors stored v1/v2 semantics; v1 may pass socket rights "
         "and an extra fd 0 in malformed mode 5.\n"
-        "A pending-unixsock-PID.case is synchronized before each execution.\n");
+        "A pending-unixsock-PID.case is synchronized before each execution.\n"
+        "--case-gate-stdio reserves stdout for framed case records and stdin "
+        "for ACKs. Use scripts/remote-case-gate.py to receive them.\n");
 }
 
 static int selftest(void) {
@@ -1143,6 +1226,7 @@ int main(int argc, char **argv) {
         {"case", required_argument, NULL, 'c'},
         {"socket-rights", no_argument, NULL, 'r'},
         {"fd-audit", no_argument, NULL, 'a'},
+        {"case-gate-stdio", no_argument, NULL, 'g'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
@@ -1171,6 +1255,9 @@ int main(int argc, char **argv) {
             if (!fuzz) { usage(stderr); return 2; }
             cfg.socket_rights = true; break;
         case 'a': cfg.fd_audit = true; break;
+        case 'g':
+            if (!fuzz) { usage(stderr); return 2; }
+            cfg.case_gate_stdio = true; break;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
@@ -1182,8 +1269,14 @@ int main(int argc, char **argv) {
     if (fuzz && !cfg.duration && !cfg.iterations) {
         fprintf(stderr, "provide a positive duration or iteration limit\n"); return 2;
     }
+    if (cfg.case_gate_stdio &&
+        (isatty(STDIN_FILENO) || isatty(STDOUT_FILENO))) {
+        fprintf(stderr, "case gate requires binary stdin/stdout pipes\n");
+        return 2;
+    }
     if (!prepare_workdir(&cfg)) { perror("workdir"); return 1; }
     fd_audit_enabled = cfg.fd_audit;
+    case_gate_enabled = cfg.case_gate_stdio;
     signal(SIGPIPE, SIG_IGN);
     if (!fuzz) {
         unixsock_case_t tc;
@@ -1208,7 +1301,9 @@ int main(int argc, char **argv) {
     }
     if (!write_run_marker(&cfg, "run-start", 0)) {
         fprintf(stderr, "cannot create run-start; use a fresh workdir "
-                        "and copy prior corpus into it if needed\n"); return 1;
+                        "and copy prior corpus into it if needed\n");
+        if (case_gate_enabled) gate_send('E', 1, case_gate_sequence, NULL, 0);
+        return 1;
     }
     struct sigaction sa = {0};
     sa.sa_handler = on_signal;
@@ -1219,13 +1314,16 @@ int main(int argc, char **argv) {
     char pending[PATH_MAX];
     int pending_fd = create_pending(&cfg, pending, sizeof(pending));
     if (pending_fd < 0) {
-        perror("pending case"); write_run_marker(&cfg, "run-end", 1); return 1;
+        perror("pending case"); write_run_marker(&cfg, "run-end", 1);
+        if (case_gate_enabled) gate_send('E', 1, case_gate_sequence, NULL, 0);
+        return 1;
     }
     if (!load_corpus(&cfg, pending_fd)) {
         perror("load corpus");
         close(pending_fd);
         write_run_marker(&cfg, "run-end", 1);
         release_corpus();
+        if (case_gate_enabled) gate_send('E', 1, case_gate_sequence, NULL, 0);
         return 1;
     }
     struct timespec start;
@@ -1243,7 +1341,7 @@ int main(int argc, char **argv) {
         if (!write_pending(pending_fd, &tc)) {
             perror("pending case"); status = 1; break;
         }
-        if (!execute_case(&tc)) {
+        if (!execute_case_gated(&tc)) {
             perror("unixsock setup"); status = 1; break;
         }
         executions++;
@@ -1269,7 +1367,8 @@ int main(int argc, char **argv) {
         }
     }
     uint64_t ms = elapsed_ms(&start);
-    printf("executions=%" PRIu64 " discoveries=%" PRIu64
+    fprintf(case_gate_enabled ? stderr : stdout,
+           "executions=%" PRIu64 " discoveries=%" PRIu64
            " skipped_non_novel=%" PRIu64 " corpus=%zu elapsed_ms=%" PRIu64
            " calls_per_second=%.1f seed=%" PRIu64
            " fd_checks=%" PRIu64 " fd_recovery_cases=%" PRIu64
@@ -1284,6 +1383,10 @@ int main(int argc, char **argv) {
     release_corpus();
     if (!write_run_marker(&cfg, "run-end", status)) {
         fprintf(stderr, "could not create run-end\n"); status = 1;
+    }
+    if (case_gate_enabled && !gate_send('E', (uint8_t)status,
+                                         case_gate_sequence, NULL, 0)) {
+        perror("case gate completion"); status = 1;
     }
     return status;
 }
