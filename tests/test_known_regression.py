@@ -49,6 +49,11 @@ class KnownRegressionStatusTests(unittest.TestCase):
         self.assertEqual(known_regression.limit_duration(aio, 60), 5)
         self.assertEqual(known_regression.environment_check(
             aio, "arm64", "27.0.1")["scope"], "range_not_documented")
+        self.assertEqual(known_regression.environment_check(
+            aio, "arm64", "27.0.1")["reasons"],
+            ["verified_environment_not_documented"])
+        self.assertFalse(known_regression.environment_check(
+            aio, "arm64", "27.0.1")["verified"])
 
     def test_batch_skips_unverified_host_and_missing_binary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -73,7 +78,7 @@ class KnownRegressionStatusTests(unittest.TestCase):
             self.assertEqual(statuses["CVE-2026-20637"],
                              "skipped_outside_verified_environment")
             self.assertEqual(statuses["CVE-2026-84530"],
-                             "skipped_missing_binary")
+                             "skipped_outside_verified_environment")
 
     def test_batch_explains_an_unimplemented_public_issue(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -168,6 +173,9 @@ class KnownRegressionStatusTests(unittest.TestCase):
             "candidate")
         self.assertIsNone(known_regression.redacted_oracle(
             "CVE-2026-84530", "known_issue=CVE-2026-84530 oracle=confirmed\n"))
+        self.assertIsNone(known_regression.redacted_oracle(
+            "CVE-2026-84530", "known_issue=CVE-2026-84530 attempts=0 "
+            "aio_observed=2 timer_observed=0 pointer_like=0 oracle=not_observed\n"))
 
     def test_incomplete_collection_cannot_be_a_negative_result(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

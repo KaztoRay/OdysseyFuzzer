@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -147,6 +148,9 @@ def main() -> int:
     parser.add_argument("--since", type=float)
     parser.add_argument("--until", type=float)
     args = parser.parse_args()
+    if any(value is not None and not math.isfinite(value)
+           for value in (args.since, args.until)):
+        parser.error("--since and --until must be finite timestamps")
     run_dir = args.run_dir.resolve()
     marker = run_dir / "run-start"
     if not run_dir.is_dir() or not marker.is_file():

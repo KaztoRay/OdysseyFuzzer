@@ -77,7 +77,7 @@ typedef struct {
     uint32_t active_selectors[MAX_ACTIVE_SELECTORS], active_count;
     selector_stats_t *selector_stats;
     pthread_mutex_t lock;
-    volatile sig_atomic_t stop;
+    int stop;
     uint64_t executions, discoveries, errors, success_seed_uses, status_cache_hits;
     uint64_t successes, unsupported, bad_arguments, other_returns;
     uint64_t confirmation_calls, unstable_content;
@@ -214,7 +214,7 @@ static void usage(FILE *out) {
 }
 
 static bool parse_u64(const char *s, uint64_t *out) {
-    if (!s || !*s || *s == '-') return false;
+    if (!s || *s < '0' || *s > '9') return false;
     errno = 0;
     char *end;
     unsigned long long value = strtoull(s, &end, 0);
@@ -235,6 +235,14 @@ static bool make_dir(const char *path) {
     }
     if (mkdir(tmp, 0700) != 0 && errno != EEXIST) { perror(tmp); return false; }
     return true;
+}
+
+static bool sync_directory(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return false;
+    bool ok = fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    return ok;
 }
 
 static bool valid_case(const testcase_t *tc) {
@@ -925,7 +933,15 @@ static void record_content_feedback(worker_t *w, io_service_t service,
 }
 
 static bool checkpoint(worker_t *w, int fd, const testcase_t *tc, bool sync) {
-    if (pwrite(fd, tc, sizeof(*tc), 0) != sizeof(*tc)) return false;
+    const uint8_t *bytes = (const uint8_t *)tc;
+    size_t written = 0;
+    while (written < sizeof(*tc)) {
+        ssize_t count = pwrite(fd, bytes + written, sizeof(*tc) - written,
+                               (off_t)written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        written += (size_t)count;
+    }
     if (sync && fsync(fd) != 0) return false;
     (void)w;
     return true;
@@ -946,14 +962,19 @@ static void *worker_main(void *arg) {
     }
     char path[1280];
     snprintf(path, sizeof(path), "%s/pending-%u.case", s->cfg.dir, w->id);
-    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
     if (fd < 0) {
         perror(path);
         IOServiceClose(connection); IOObjectRelease(service);
         __sync_fetch_and_add(&s->errors, 1); return NULL;
     }
+    if (!sync_directory(s->cfg.dir)) {
+        fprintf(stderr, "worker %u: could not sync pending case directory\n", w->id);
+        close(fd); IOServiceClose(connection); IOObjectRelease(service);
+        __sync_fetch_and_add(&s->errors, 1); return NULL;
+    }
     uint64_t local = 0;
-    while (!s->stop) {
+    while (!__atomic_load_n(&s->stop, __ATOMIC_RELAXED)) {
         if (s->cfg.duration && elapsed_ms(&s->started) >= s->cfg.duration * 1000) break;
         if (s->cfg.iterations && __atomic_load_n(&s->executions, __ATOMIC_RELAXED) >= s->cfg.iterations) break;
         testcase_t tc;
@@ -976,7 +997,10 @@ static void *worker_main(void *arg) {
         __sync_fetch_and_add(&s->executions, 1);
         local++;
     }
-    fsync(fd); close(fd);
+    bool pending_closed = fsync(fd) == 0;
+    if (close(fd) != 0) pending_closed = false;
+    if (!pending_closed)
+        __sync_fetch_and_add(&s->errors, 1);
     IOServiceClose(connection);
     IOObjectRelease(service);
     return NULL;
@@ -1057,7 +1081,7 @@ static bool write_run_end(const char *dir, int status) {
     bool ok = dprintf(fd, "ended=%lld\nstatus=%d\n", (long long)time(NULL), status) > 0 &&
         fsync(fd) == 0;
     if (close(fd)) ok = false;
-    return ok;
+    return ok && sync_directory(dir);
 }
 
 static int fuzz(config_t cfg) {
@@ -1076,7 +1100,7 @@ static int fuzz(config_t cfg) {
         cfg.service, cfg.registry_name, cfg.open_type, (long long)time(NULL)) > 0 &&
         fsync(marker_fd) == 0;
     if (close(marker_fd)) marker_ok = false;
-    if (!marker_ok) { unlink(marker); return 1; }
+    if (!marker_ok || !sync_directory(cfg.dir)) { unlink(marker); return 1; }
     state_t *s = calloc(1, sizeof(*s));
     if (!s) { write_run_end(cfg.dir, 1); return 1; }
     s->cfg = cfg;
@@ -1127,7 +1151,8 @@ static int fuzz(config_t cfg) {
     for (uint32_t i = 0; i < cfg.workers; i++) {
         workers[i] = (worker_t){.state=s, .id=i, .rng=mix(cfg.seed + i)};
         if (pthread_create(&threads[i], NULL, worker_main, &workers[i])) {
-            s->stop = 1; launch_error = true; break;
+            __atomic_store_n(&s->stop, 1, __ATOMIC_RELAXED);
+            launch_error = true; break;
         }
         started_workers++;
     }
@@ -1447,7 +1472,9 @@ int main(int argc, char **argv) {
         switch (opt) {
         case 't': if (num > UINT32_MAX) return 2; cfg.open_type = (uint32_t)num; break;
         case 'w': if (num < 1 || num > 64) return 2; cfg.workers = (uint32_t)num; break;
-        case 'D': cfg.duration = num; duration_set = true; break;
+        case 'D':
+            if (num > UINT64_MAX / 1000U) return 2;
+            cfg.duration = num; duration_set = true; break;
         case 'i': cfg.iterations = num; iterations_set = true; break;
         case 'S': if (num < 1 || num > 65536) return 2; cfg.selector_max = (uint32_t)num; break;
         case 'Q': if (num >= 65536) return 2; cfg.selector_start = (uint32_t)num; break;

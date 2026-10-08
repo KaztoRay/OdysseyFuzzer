@@ -305,6 +305,32 @@ static int selftest(void) {
         known_input.fifo_read_bytes != FIFO_READ_BYTES ||
         known_input.polls_per_iteration != POLLS_PER_ITERATION ||
         known_input.aio_marker != AIO_MARKER) return 1;
+    audit_extinfo_t records[2] = {0};
+    records[0].event.filter = EVFILT_TIMER;
+    records[0].event.ident = 123;
+    records[0].event.udata = TIMER_MARKER;
+    records[1].event.filter = EVFILT_AIO;
+    records[1].event.ident = 0x1234;
+    records[1].event.udata = AIO_MARKER;
+    records[1].sdata = UINT64_C(0xfffffff012345678);
+    observation_t observation = {0};
+    uint64_t stable_value = 0;
+    unsigned stable_hits = 0;
+    inspect_records(records, 2, 0x1234, &observation,
+                    &stable_value, &stable_hits);
+    if (observation.candidate || observation.aio_observed != 1 ||
+        observation.timer_observed != 1 || observation.pointer_like != 1 ||
+        observation.timer_pointer_like || observation.unexpected_data)
+        return 1;
+    inspect_records(records, 2, 0x1234, &observation,
+                    &stable_value, &stable_hits);
+    if (!observation.candidate || observation.pointer_like != 2 ||
+        stable_hits != 2) return 1;
+    records[1].event.udata++;
+    observation = (observation_t){0};
+    inspect_records(records, 2, 0x1234, &observation,
+                    &stable_value, &stable_hits);
+    if (observation.aio_observed != 0 || observation.candidate) return 1;
     puts("known-84530 selftest passed");
     return 0;
 }

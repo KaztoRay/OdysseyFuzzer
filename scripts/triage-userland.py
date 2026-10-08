@@ -147,6 +147,7 @@ def main() -> int:
     new_groups: dict[str, dict] = {}
     repeat_groups: dict[str, dict] = {}
     duplicate_reports = new_observations = skipped_reports = skipped_manifests = 0
+    incomplete_collections = 0
     errors: list[str] = []
 
     for manifest_path in manifest_paths(args.paths or [Path("runs")]):
@@ -182,6 +183,14 @@ def main() -> int:
             skipped_manifests += 1
             note_error(errors, f"{manifest_path}: collection directory and ID disagree")
             continue
+        collection_errors = manifest.get("collection_errors", [])
+        if not isinstance(collection_errors, list):
+            skipped_manifests += 1
+            note_error(errors, f"{manifest_path}: invalid collection error list")
+            continue
+        if collection_errors:
+            incomplete_collections += 1
+            note_error(errors, f"{manifest_path}: report collection was incomplete")
         manifest_digest = hashlib.sha256(raw_manifest).hexdigest()
         db.execute("BEGIN IMMEDIATE")
         previous = db.execute(
@@ -255,7 +264,7 @@ def main() -> int:
                 db.execute("UPDATE findings SET last_seen_utc=? WHERE fingerprint=?",
                            (timestamp, fingerprint))
 
-            if known_report:
+            if known_report and observation.rowcount:
                 duplicate_reports += 1
             if observation.rowcount:
                 new_observations += 1
@@ -282,6 +291,7 @@ def main() -> int:
         "new_run_observations": new_observations,
         "skipped_reports": skipped_reports,
         "skipped_manifests": skipped_manifests,
+        "incomplete_collections": incomplete_collections,
         "database": str(args.database),
     }
     if errors:
@@ -290,7 +300,7 @@ def main() -> int:
         result["findings"] = list_findings(db)
     print(json.dumps(result, ensure_ascii=False))
     db.close()
-    return 1 if skipped_reports or skipped_manifests else 0
+    return 1 if skipped_reports or skipped_manifests or incomplete_collections else 0
 
 
 if __name__ == "__main__":

@@ -63,6 +63,9 @@ static uint64_t rng_state;
 static image_case_t *seeds[MAX_SEEDS], *corpus[MAX_CASES];
 static size_t seed_count, corpus_count;
 static uint64_t feedback_seen[SEEN_SLOTS], input_seen[SEEN_SLOTS];
+static size_t tracked_count, revalidated_count;
+
+static observation_t observe(decoder_t *decoder, const image_case_t *tc);
 
 static void on_signal(int sig) { (void)sig; stop_requested = 1; }
 
@@ -330,28 +333,58 @@ static bool append_case(image_case_t **list, size_t *count, size_t limit,
     return true;
 }
 
-static void load_corpus(const config_t *cfg) {
+static bool retain_corpus_case(const image_case_t *tc) {
+    if (corpus_count < MAX_CASES)
+        return append_case(corpus, &corpus_count, MAX_CASES, tc);
+    /* Reservoir sampling bounds memory while retaining a sample of every
+       observed outcome, including those loaded from previous runs. */
+    if (rnd((uint32_t)(tracked_count + 1)) < MAX_CASES)
+        *corpus[rnd(MAX_CASES)] = *tc;
+    return true;
+}
+
+/* Feedback is an observation of the current decoder, not an immutable
+   property of the input. Reobserve saved cases after OS or codec changes.
+   The pending case is made durable first so a startup crash is attributable. */
+static bool load_corpus(const config_t *cfg, decoder_t *decoder,
+                        int pending_fd) {
     char path[PATH_MAX];
-    if (!path_join(path, sizeof(path), cfg->workdir, "corpus")) return;
+    if (!path_join(path, sizeof(path), cfg->workdir, "corpus")) return false;
     DIR *dir = opendir(path);
-    if (!dir) return;
+    if (!dir) return false;
+    bool ok = true;
     struct dirent *ent;
-    while ((ent = readdir(dir)) && corpus_count < MAX_CASES) {
+    while (tracked_count < SEEN_SLOTS && !stop_requested) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            if (errno) ok = false;
+            break;
+        }
         size_t len = strlen(ent->d_name);
         if (len < 6 || strcmp(ent->d_name + len - 5, ".case")) continue;
         char file[PATH_MAX];
         if (!path_join(file, sizeof(file), path, ent->d_name)) continue;
         image_case_t tc;
-        if (!read_case(file, &tc) || !tc.feedback) continue;
+        if (!read_case(file, &tc)) continue;
         uint64_t ih = input_hash(&tc);
-        if (seen_has(input_seen, ih) ||
-            seen_has(feedback_seen, tc.feedback)) continue;
-        if (append_case(corpus, &corpus_count, MAX_CASES, &tc)) {
-            seen_add(input_seen, ih);
-            seen_add(feedback_seen, tc.feedback);
+        if (seen_has(input_seen, ih)) continue;
+        if (!write_case(pending_fd, &tc, true, true)) {
+            ok = false;
+            break;
         }
+        tc.feedback = observe(decoder, &tc).feedback;
+        revalidated_count++;
+        if (seen_has(feedback_seen, tc.feedback)) continue;
+        if (!retain_corpus_case(&tc) || !seen_add(input_seen, ih) ||
+            !seen_add(feedback_seen, tc.feedback)) {
+            ok = false;
+            break;
+        }
+        tracked_count++;
     }
-    closedir(dir);
+    if (closedir(dir)) ok = false;
+    return ok;
 }
 
 static void release_cases(void) {
@@ -786,7 +819,8 @@ static void usage(FILE *stream) {
           "Seed files\n"
           "must be regular files of 1..16384 bytes. A pending image case is\n"
           "written before every decode; fsync occurs every N cases (default 1).\n"
-          "Use a fresh workdir for every run and copy a prior corpus into it.\n",
+          "Replay gets a unique default workdir. Explicit workdirs must be fresh.\n"
+          "Copy a prior corpus into a fresh fuzz workdir to continue it.\n",
           stream);
 }
 
@@ -823,7 +857,7 @@ int main(int argc, char **argv) {
     const char *case_path = NULL;
     const char *seed_files[MAX_SEEDS] = {0};
     size_t seed_file_count = 0;
-    bool duration_set = false, iterations_set = false;
+    bool duration_set = false, iterations_set = false, workdir_set = false;
     static const struct option options[] = {
         {"duration", required_argument, NULL, 'd'},
         {"iterations", required_argument, NULL, 'i'},
@@ -857,7 +891,8 @@ int main(int argc, char **argv) {
             if (strlen(optarg) >= sizeof(cfg.workdir) - 128) {
                 fprintf(stderr, "workdir path is too long\n"); return 2;
             }
-            snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", optarg); break;
+            snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", optarg);
+            workdir_set = true; break;
         case 'f':
             if (!fuzz || seed_file_count >= MAX_SEEDS - 5) {
                 usage(stderr); return 2;
@@ -874,6 +909,15 @@ int main(int argc, char **argv) {
     }
     if (optind != argc || (fuzz && case_path) ||
         (!fuzz && !case_path)) { usage(stderr); return 2; }
+    if (!fuzz && !workdir_set) {
+        if (!make_dir("runs") ||
+            snprintf(cfg.workdir, sizeof(cfg.workdir),
+                     "runs/imageio-replay-XXXXXX") >=
+                (int)sizeof(cfg.workdir) ||
+            !mkdtemp(cfg.workdir)) {
+            perror("replay workdir"); return 1;
+        }
+    }
     if (fuzz && iterations_set && !duration_set) cfg.duration = 0;
     if (fuzz && !cfg.duration && !cfg.iterations) {
         fprintf(stderr, "provide a positive duration or iteration limit\n");
@@ -897,7 +941,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "could not initialize ImageIO decoder\n");
         decoder_release(&decoder); release_cases(); return 1;
     }
-    if (fuzz && !marker(&cfg, "run-start", 0)) {
+    if (!marker(&cfg, "run-start", 0)) {
         fprintf(stderr, "cannot create run-start; use a fresh workdir\n");
         decoder_release(&decoder); release_cases(); return 1;
     }
@@ -905,10 +949,11 @@ int main(int argc, char **argv) {
     int pending_fd = create_pending(&cfg, pending, sizeof(pending));
     if (pending_fd < 0) {
         perror("pending case");
-        if (fuzz) marker(&cfg, "run-end", 1);
+        (void)marker(&cfg, "run-end", 1);
         decoder_release(&decoder); release_cases(); return 1;
     }
     if (!fuzz) {
+        fprintf(stderr, "replay_workdir=%s\n", cfg.workdir);
         image_case_t tc;
         int status = 0;
         if (!read_case(case_path, &tc) ||
@@ -932,6 +977,10 @@ int main(int argc, char **argv) {
         }
         if (close(pending_fd)) status = 1;
         decoder_release(&decoder); release_cases();
+        if (!marker(&cfg, "run-end", status)) {
+            fprintf(stderr, "could not create run-end\n");
+            status = 1;
+        }
         return status;
     }
     struct sigaction sa = {0};
@@ -940,7 +989,13 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     rng_state = cfg.seed;
-    load_corpus(&cfg);
+    if (!load_corpus(&cfg, &decoder, pending_fd)) {
+        fprintf(stderr, "could not load and revalidate image corpus\n");
+        (void)close(pending_fd);
+        decoder_release(&decoder); release_cases();
+        (void)marker(&cfg, "run-end", 1);
+        return 1;
+    }
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     uint64_t executions = 0, discoveries = 0, recognized = 0;
@@ -949,10 +1004,6 @@ int main(int argc, char **argv) {
     while (!stop_requested &&
            (!cfg.iterations || executions < cfg.iterations) &&
            (!cfg.duration || elapsed_ms(&start) < cfg.duration * 1000)) {
-        if (corpus_count >= MAX_CASES) {
-            fprintf(stderr, "corpus limit (%u cases) reached\n", MAX_CASES);
-            status = 2; break;
-        }
         image_case_t tc;
         generate_case(&tc, executions);
         bool durable = (executions % cfg.checkpoint_every) == 0;
@@ -966,6 +1017,9 @@ int main(int argc, char **argv) {
         recognized += obs.type != 0;
         thumbnails += obs.thumbnail;
         rendered += obs.drawn;
+        /* A full open-addressed table has no empty slot; probing for every
+           subsequent miss would otherwise cost SEEN_SLOTS operations. */
+        if (tracked_count == SEEN_SLOTS) continue;
         if (seen_has(feedback_seen, tc.feedback)) continue;
         uint64_t ih = input_hash(&tc);
         if (seen_has(input_seen, ih)) continue;
@@ -974,25 +1028,31 @@ int main(int argc, char **argv) {
             fprintf(stderr, "could not save image corpus case\n");
             status = 1; break;
         }
-        seen_add(feedback_seen, tc.feedback);
-        seen_add(input_seen, ih);
+        if (!seen_add(feedback_seen, tc.feedback) ||
+            !seen_add(input_seen, ih)) {
+            fprintf(stderr, "image feedback table is inconsistent\n");
+            status = 1; break;
+        }
+        if (!retain_corpus_case(&tc)) {
+            fprintf(stderr, "could not retain image corpus case\n");
+            status = 1; break;
+        }
+        tracked_count++;
         if (saved == SAVE_NEW) {
             discoveries++;
-            if (!append_case(corpus, &corpus_count, MAX_CASES, &tc)) {
-                fprintf(stderr, "could not retain image corpus case\n");
-                status = 1; break;
-            }
         }
     }
     uint64_t ms = elapsed_ms(&start);
     printf("executions=%" PRIu64 " discoveries=%" PRIu64
            " sources=%" PRIu64 " recognized=%" PRIu64
            " thumbnails=%" PRIu64 " rendered=%" PRIu64
-           " corpus=%zu elapsed_ms=%" PRIu64
+           " corpus=%zu tracked_feedback=%zu revalidated=%zu"
+           " feedback_table_full=%u elapsed_ms=%" PRIu64
            " calls_per_second=%.1f seed=%" PRIu64
            " checkpoint_every=%u\n",
            executions, discoveries, sources, recognized, thumbnails,
-           rendered, corpus_count, ms,
+           rendered, corpus_count, tracked_count, revalidated_count,
+           tracked_count == SEEN_SLOTS ? 1U : 0U, ms,
            ms ? (double)executions * 1000.0 / (double)ms : 0.0,
            cfg.seed, cfg.checkpoint_every);
     if (fsync(pending_fd)) status = 1;

@@ -88,6 +88,21 @@ class UserlandTriageTests(unittest.TestCase):
             self.assertEqual(second["new_groups"], [])
             self.assertEqual(second["repeat_groups"], [])
             self.assertEqual(second["new_run_observations"], 0)
+            self.assertEqual(second["duplicate_reports_suppressed"], 0)
+
+    def test_incomplete_collection_is_visible_without_discarding_saved_report(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            manifest_path = create_collection(base, "run", "collection-a",
+                                              [crash("0x100001234")])
+            manifest = json.loads(manifest_path.read_text())
+            manifest["collection_errors"] = ["source report changed while reading"]
+            manifest_path.write_text(json.dumps(manifest))
+            code, result = triage(base, base / "findings.sqlite", listing=True)
+            self.assertEqual(code, 1)
+            self.assertEqual(result["incomplete_collections"], 1)
+            self.assertEqual(len(result["new_groups"]), 1)
+            self.assertEqual(len(result["findings"]), 1)
 
     def test_address_shift_groups_but_different_fault_site_stays_separate(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:

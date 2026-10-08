@@ -38,9 +38,31 @@ def close_run_window(directory: Path, status: int) -> None:
         os.fsync(marker.fileno())
 
 
+def read_log_tail(path: Path, limit: int = 128 * 1024) -> str:
+    """Bound scheduler memory even if a failing target writes a large log."""
+    with path.open("rb") as log:
+        log.seek(0, os.SEEK_END)
+        size = log.tell()
+        log.seek(max(0, size - limit))
+        tail = log.read()
+    if size > limit:
+        tail = tail.partition(b"\n")[2]
+    return tail.decode("utf-8", errors="replace")
+
+
 def feedback_observation(log: str, duration_limit: int) -> tuple[int, float] | None:
     """Read the fuzzer's final summary as a scheduling hint, not coverage."""
+    output_new = 0
     for line in reversed(log.splitlines()):
+        if line.startswith(("output_mode=all ", "output_selector=")):
+            fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
+            try:
+                output_new = int(fields["output_new"])
+            except (KeyError, ValueError):
+                return None
+            if output_new < 0:
+                return None
+            continue
         if not line.startswith("executions="):
             continue
         fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
@@ -50,7 +72,11 @@ def feedback_observation(log: str, duration_limit: int) -> tuple[int, float] | N
             rate = float(fields["rate"].removesuffix("/s"))
         except (KeyError, ValueError):
             return None
-        if (executions < 0 or discoveries < 0 or discoveries > executions or
+        # `new` includes output discoveries; one call can add both a status
+        # case and an output case, so `new` can exceed executions.
+        if (executions < 0 or discoveries < output_new or
+                output_new > executions or
+                discoveries > executions + output_new or
                 not math.isfinite(rate) or rate < 0):
             return None
         observed_seconds = executions / rate if rate > 0 else duration_limit
@@ -77,7 +103,7 @@ def recent_history(root: Path, targets: list[tuple[str, int, str]],
                 ended = marker.read_text(encoding="utf-8")
                 if not re.search(r"(?m)^status=0$", ended):
                     continue
-                observation = feedback_observation(log.read_text(encoding="utf-8"),
+                observation = feedback_observation(read_log_tail(log),
                                                    duration_limit)
             except (OSError, UnicodeError):
                 continue
@@ -267,7 +293,7 @@ def main() -> int:
                 elif args.adaptive_targets:
                     try:
                         observation = feedback_observation(
-                            (directory / "campaign.log").read_text(encoding="utf-8"),
+                            read_log_tail(directory / "campaign.log"),
                             args.per_target_seconds)
                     except (OSError, UnicodeError):
                         observation = None

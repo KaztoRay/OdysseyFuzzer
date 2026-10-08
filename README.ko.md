@@ -242,7 +242,7 @@ python3 scripts/collect-userland-crashes.py runs/imageio-001
 python3 scripts/triage-userland.py runs --list
 ```
 
-`PID`는 실제 실행 디렉터리에 기록된 파일명으로 바꿉니다. 사례에 이미지 바이트가 포함되므로 재실행에 원본 시드 파일은 필요하지 않습니다. 코퍼스 사례를 재실행하면 `expected_feedback`과 `match=yes|no`가 나오며, 피드백을 기록하지 않은 직전 입력은 `match=not_recorded`로 표시합니다. 퍼징이나 재실행마다 새 작업 디렉터리를 사용하고, 이전 코퍼스에서 이어가려면 새 디렉터리로 복사합니다. 디코딩 전에 직전 입력을 쓰며 기본 `--checkpoint-every 1`은 매번 디스크에 동기화합니다. 값을 늘리면 처리량이 증가할 수 있지만 충돌 직전 입력이 유실될 수 있습니다. 수집기는 실행 시간 범위의 `odyssey-imageio` `.crash` 또는 `.ips` 리포트와 직전 입력을 각각 `userland-crashes/reports/`와 `userland-crashes/inputs/`에 복사하고, 변경하지 않는 매니페스트를 `userland-crashes/collections/`에 둡니다. 분류 도구는 예외와 안정적인 스택 프레임 세 개가 있으면 이를 이용하고, 그렇지 않으면 원본 리포트가 완전히 같을 때만 묶으며 실행별 관찰 기록은 별도로 보존합니다. 같은 시간 범위의 직전 입력과 충돌 리포트만으로 원인 관계가 입증되지는 않습니다.
+`PID`는 실제 실행 디렉터리에 기록된 파일명으로 바꿉니다. 사례에 이미지 바이트가 포함되므로 재실행에 원본 시드 파일은 필요하지 않습니다. 코퍼스 사례를 재실행하면 `expected_feedback`과 `match=yes|no`가 나오며, 피드백을 기록하지 않은 직전 입력은 `match=not_recorded`로 표시합니다. 퍼징이나 재실행마다 새 작업 디렉터리를 사용하고, 재실행 경로를 생략하면 고유 디렉터리가 만들어집니다. 이전 코퍼스에서 이어가려면 새 퍼징 디렉터리로 복사합니다. 시작할 때 저장된 이미지 사례를 현재 OS에서 다시 디코딩한 후 피드백을 사용합니다. 변이용 메모리 코퍼스는 최대 2,048건으로 유지하면서 퍼징을 계속하고, 요약에는 추적된 피드백 수와 테이블 포화 여부가 표시됩니다. 디코딩 전에 직전 입력을 쓰며 기본 `--checkpoint-every 1`은 매번 디스크에 동기화합니다. 값을 늘리면 처리량이 증가할 수 있지만 충돌 직전 입력이 유실될 수 있습니다. 수집기는 실행 시간 범위의 `odyssey-imageio` `.crash` 또는 `.ips` 리포트와 직전 입력을 각각 `userland-crashes/reports/`와 `userland-crashes/inputs/`에 복사하고, 변경하지 않는 매니페스트를 `userland-crashes/collections/`에 둡니다. 분류 도구는 예외와 안정적인 스택 프레임 세 개가 있으면 이를 이용하고, 그렇지 않으면 원본 리포트가 완전히 같을 때만 묶으며 실행별 관찰 기록은 별도로 보존합니다. 수집이 불완전하면 복사된 리포트는 보존하고 분류 도구가 실패 상태로 종료합니다. 같은 시간 범위의 직전 입력과 충돌 리포트만으로 원인 관계가 입증되지는 않습니다.
 
 ## 패닉 리포트 수집
 
@@ -276,13 +276,13 @@ python3 scripts/known-regression.py run-all --duration 5 \
   --workdir runs/known/batch-001 --resume
 ```
 
-`run-all`은 사례에 공개 재현이 검증된 아키텍처와 OS 범위가 있을 때 이를 확인하고, 범위를 벗어난 사례는 건너뜁니다. 배치의 `summary.json`과 실행된 사례별 증거 디렉터리·`result.json`을 남깁니다. 이어서 실행할 때 중단 중이던 사례는 재실행하지 않고 미검증 증거로 보존합니다. AF_UNIX 공개 재현은 x86_64 Sonoma 14.2–14.4에서, AppleKeyStore 공개 시험은 arm64 macOS 26.1–26.2에서만 검증됐습니다. 기존에 프로파일한 arm64 macOS 27.0.1 장비에서는 둘 다 건너뜁니다. [AIO/kqueue의 공개 macOS 코드](https://github.com/vschko/CaseStudies/blob/main/CVE-2026-84530/poc-macos.c)는 검증된 Mac 빌드나 아키텍처를 밝히지 않아, 배치가 환경 범위로 거르지 않고 시도할 수 있습니다. 이것이 적용 가능성을 입증하지는 않습니다. 범위 밖에서 단일 사례를 명시적으로 시도하려면 `--allow-outside-verified-environment`가 필요합니다.
+`run-all`은 사례에 공개 재현이 검증된 아키텍처와 OS 범위가 있을 때 이를 확인하고, 범위를 벗어난 사례는 건너뜁니다. 배치의 `summary.json`과 실행된 사례별 증거 디렉터리·`result.json`을 남깁니다. 이어서 실행할 때 중단 중이던 사례는 재실행하지 않고 미검증 증거로 보존합니다. AF_UNIX 공개 재현은 x86_64 Sonoma 14.2–14.4에서, AppleKeyStore 공개 시험은 arm64 macOS 26.1–26.2에서만 검증됐습니다. 기존에 프로파일한 arm64 macOS 27.0.1 장비에서는 둘 다 건너뜁니다. [AIO/kqueue의 공개 macOS 코드](https://github.com/vschko/CaseStudies/blob/main/CVE-2026-84530/poc-macos.c)는 검증된 Mac 빌드나 아키텍처를 밝히지 않아 해당 결과 차단 탐침은 배치에서 건너뜁니다. 해당 사례를 의도적으로 단독 실행하려면 `--allow-outside-verified-environment`가 필요합니다.
 
 `not_reproduced_in_this_run`은 해당 실행에서 패닉 리포트를 관찰하지 못했다는 뜻입니다. 리포트가 나오면 `unverified_panic_candidate`로 기록합니다. AIO/kqueue 탐침에서는 패닉 리포트가 없을 때 `candidate`, `unavailable`, `not_observed`가 각각 `unverified_disclosure_candidate`, `oracle_unavailable`, `not_reproduced_in_this_run`으로 기록됩니다. 이 결과만으로 CVE 일치를 판정할 수 없습니다. 분류기는 실행 시간 범위가 확정되고 카탈로그에서 검토한 패닉 문구가 정확히 일치할 때만 기존 CVE를 연결합니다. 현재 그런 검토된 서명은 없습니다. 일반적인 오류는 원본 리포트가 정확히 같을 때만 중복 처리하고, 서로 다른 리포트는 특징적인 패닉 문구와 커널 확장 정보가 함께 일치해야 묶습니다. 취약점 주장 전 전체 리포트, OS 버전, 재현 경로를 확인해야 합니다. 배치 실행기와 AF_UNIX·AppleKeyStore·AIO/kqueue 탐침은 전용 Mac에서의 빌드와 실행 검증을 기다리고 있습니다.
 
 ## 원격 스모크 테스트
 
-이 스크립트는 이 저장소를 테스트 Mac에 복사하고 빌드·자체 검증·서비스 스캔·10초 퍼징을 실행합니다. SSH 암호 인증을 사용하는 경우 첫 접속에서 비밀번호를 입력하면 그 연결을 나머지 단계에서 재사용합니다.
+이 스크립트는 소스·스크립트·테스트·공개 취약점 목록·대상·시드를 테스트 Mac에 복사합니다. 모든 실행 파일을 빌드하고 C 자체 검증과 Python 단위 테스트를 실행한 뒤, 공개 취약점 목록 로딩 확인과 IOKit 서비스 스캔, 제한된 IOKit·ImageIO 퍼징을 수행합니다. 각 퍼징 실행은 새 증거 디렉터리를 사용합니다. SSH 암호 인증을 사용하는 경우 첫 접속에서 비밀번호를 입력하면 그 연결을 나머지 단계에서 재사용합니다.
 
 ```sh
 ./scripts/remote-smoke.sh USER@TEST_MAC IOHIDSystem 1

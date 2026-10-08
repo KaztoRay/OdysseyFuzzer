@@ -62,12 +62,14 @@ def compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
 
 def environment_check(entry: dict, architecture: str,
                       version: str | None) -> dict:
-    """Only a documented reproducer environment is eligible for batch runs."""
+    """Keep an unverified redacted oracle out of automatic batch runs."""
     runner = entry["runner"]
     reasons = []
     supported = runner.get("verified_architectures")
     documented_range = bool(supported or runner.get("verified_macos_min") or
                             runner.get("verified_macos_max"))
+    if runner.get("oracle") == "redacted_candidate_v1" and not documented_range:
+        reasons.append("verified_environment_not_documented")
     if supported and architecture not in supported:
         reasons.append("architecture_outside_verified_range")
     current = version_tuple(version)
@@ -81,9 +83,9 @@ def environment_check(entry: dict, architecture: str,
             reasons.append("macos_version_outside_verified_range")
     return {"verified": not reasons, "reasons": reasons,
             "documented_range": documented_range,
-            "scope": ("outside_documented_range" if reasons else
-                      "within_documented_range" if documented_range else
-                      "range_not_documented"),
+            "scope": ("range_not_documented" if not documented_range else
+                      "outside_documented_range" if reasons else
+                      "within_documented_range"),
             "architecture": architecture, "macos_version": version,
             "verified_architectures": supported,
             "verified_macos_min": runner.get("verified_macos_min"),
@@ -125,7 +127,7 @@ def redacted_oracle(issue_id: str, stdout: str) -> str | None:
             if value == "candidate" and not (attempts and aio >= 2 and
                                               timer and pointers >= 2):
                 return None
-            if value == "not_observed" and aio < 2:
+            if value == "not_observed" and not (attempts and aio >= 2 and timer):
                 return None
             return value
     return None

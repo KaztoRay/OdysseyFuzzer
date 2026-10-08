@@ -40,6 +40,17 @@ class IOKitCampaignTests(unittest.TestCase):
         log = ("other output\nexecutions=100 rate=20.0/s corpus=7 new=4 "
                "success=80 unsupported=2 errors=0\n")
         self.assertEqual(campaign.feedback_observation(log, 10), (4, 5.0))
+        self.assertEqual(campaign.feedback_observation(
+            log + "output_mode=all output_corpus=8 output_new=3 "
+            "output_probes=10/4096\n", 10), (4, 5.0))
+        self.assertEqual(campaign.feedback_observation(
+            log.replace("executions=100", "executions=3") +
+            "output_mode=all output_corpus=8 output_new=2\n", 10),
+            (4, 1.0))
+        self.assertIsNone(campaign.feedback_observation(
+            log + "output_mode=all output_new=101\n", 10))
+        self.assertIsNone(campaign.feedback_observation(
+            log + "output_mode=all output_new=9\n", 10))
         self.assertIsNone(campaign.feedback_observation("fake run completed", 10))
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -58,6 +69,11 @@ class IOKitCampaignTests(unittest.TestCase):
             (newer / "run-end").write_text("status=0\n")
             self.assertEqual(campaign.recent_history(root, [target], 10)[target],
                              [(4, 5.0), (2, 5.0)])
+            (newer / "campaign.log").write_text(
+                "noise\n" * 30000 + log.replace("new=4", "new=9") +
+                "output_mode=all output_corpus=8 output_new=9\n")
+            self.assertEqual(campaign.recent_history(root, [target], 10)[target],
+                             [(4, 5.0), (9, 5.0)])
 
     def test_cycles_separate_evidence_and_share_corpus(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

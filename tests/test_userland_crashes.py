@@ -32,6 +32,13 @@ def report(process: str, address: str) -> str:
 
 
 class UserlandCrashEvidenceTests(unittest.TestCase):
+    def test_nonfinite_collection_window_is_rejected(self) -> None:
+        completed = subprocess.run([sys.executable, str(SCRIPT), "/no-such-run",
+                                    "--since", "nan"], capture_output=True,
+                                   text=True, check=False)
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("finite timestamps", completed.stderr)
+
     def test_distinct_addresses_share_only_a_stable_three_frame_signature(self) -> None:
         first = report("odyssey-imageio", "0x100001234").encode()
         second = report("odyssey-imageio", "0x200001234").encode()
