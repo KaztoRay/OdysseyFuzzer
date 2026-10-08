@@ -61,5 +61,25 @@
       "verified_macos_min": "26.1",
       "verified_macos_max": "26.2"
     }
+  },
+  "CVE-2026-84530": {
+    "component": "Kernel / AIO kqueue saved event data",
+    "classification": "previously_disclosed",
+    "fixed_release": "macOS Tahoe 26.7",
+    "fixed_macos_version": "26.7",
+    "advisory": "https://support.apple.com/en-us/149042",
+    "reproducer_reference": "https://github.com/vschko/CaseStudies/blob/main/CVE-2026-84530/poc-macos.c",
+    "description": "Bounded, redacted read-only observation of the disclosed AIO kqueue saved-data path. The public macOS source does not document a verified Mac build or architecture; a candidate oracle is not a CVE match.",
+    "panic_component_hints": ["AIO", "kqueue"],
+    "panic_signatures": [],
+    "runner": {
+      "status": "implemented",
+      "binary": "build/known-84530",
+      "cli": "bounded_v1",
+      "oracle": "redacted_candidate_v1",
+      "default_iterations": 1,
+      "max_iterations": 4,
+      "max_duration_seconds": 5
+    }
   }
 }

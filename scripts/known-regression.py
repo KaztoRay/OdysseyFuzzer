@@ -90,11 +90,45 @@ def environment_check(entry: dict, architecture: str,
             "verified_macos_max": runner.get("verified_macos_max")}
 
 
-def assess_run(outcome: str, report_count: int) -> str:
+def assess_run(outcome: str, report_count: int,
+               oracle: str | None = None) -> str:
     """A report during a known-path test is not proof of the disclosed bug."""
     if outcome != "completed":
         return outcome
-    return "unverified_panic_candidate" if report_count else "not_reproduced_in_this_run"
+    if report_count:
+        return "unverified_panic_candidate"
+    if oracle == "candidate":
+        return "unverified_disclosure_candidate"
+    if oracle == "unavailable":
+        return "oracle_unavailable"
+    return "not_reproduced_in_this_run"
+
+
+def redacted_oracle(issue_id: str, stdout: str) -> str | None:
+    """Accept only a complete known-probe summary, never leaked values."""
+    for line in reversed(stdout.splitlines()):
+        fields = dict(token.split("=", 1) for token in line.split() if "=" in token)
+        if fields.get("known_issue") == issue_id:
+            value = fields.get("oracle")
+            if value not in ("candidate", "not_observed", "unavailable"):
+                return None
+            try:
+                attempts = int(fields["attempts"])
+                aio = int(fields["aio_observed"])
+                timer = int(fields["timer_observed"])
+                pointers = int(fields["pointer_like"])
+            except (KeyError, ValueError):
+                return None
+            if not (0 <= attempts <= 4 and 0 <= pointers <= aio and
+                    0 <= timer and aio >= 0):
+                return None
+            if value == "candidate" and not (attempts and aio >= 2 and
+                                              timer and pointers >= 2):
+                return None
+            if value == "not_observed" and aio < 2:
+                return None
+            return value
+    return None
 
 
 def write_json(path: Path, value: dict, *, replace: bool = False) -> None:
@@ -123,6 +157,10 @@ def limit_iterations(entry: dict, requested: int | None) -> int:
         raise ValueError("iterations must be positive")
     value = runner["default_iterations"] if requested is None else requested
     return min(value, runner["max_iterations"])
+
+
+def limit_duration(entry: dict, requested: int) -> int:
+    return min(requested, entry["runner"].get("max_duration_seconds", 60))
 
 
 def collect(workdir: Path) -> tuple[dict, dict | None, str | None]:
@@ -168,7 +206,8 @@ def result_record(issue_id: str, workdir: Path, status: str, *,
                   iterations: int, manifest: dict | None = None,
                   triage: dict | None = None, stdout: str = "", stderr: str = "",
                   error: str | None = None,
-                  binary_sha256: str | None = None) -> dict:
+                  binary_sha256: str | None = None,
+                  oracle: str | None = None) -> dict:
     entry = CATALOG[issue_id]
     reports = len((manifest or {}).get("reports") or [])
     collection_id = (manifest or {}).get("collection_id")
@@ -179,7 +218,10 @@ def result_record(issue_id: str, workdir: Path, status: str, *,
     return {
         "schema_version": SCHEMA_VERSION, "known_issue_id": issue_id,
         "classification": entry["classification"], "status": status,
-        "known_issue_match": "unverified" if reports else "not_observed",
+        "known_issue_match": "unverified" if reports or oracle == "candidate" else
+                             "not_observed" if status == "not_reproduced_in_this_run" else
+                             "unavailable",
+        "redacted_oracle": oracle,
         "panic_attribution": "unverified" if reports else "none",
         "report_time_window": ((manifest or {}).get("attribution") or {}).get("status"),
         "workdir": str(workdir), "macos_version": environment["macos_version"],
@@ -249,12 +291,16 @@ def run_issue(issue_id: str, workdir: Path, duration: int, iterations: int,
             "status") != "bounded_time_window":
         status = "unbounded_collection"
         error = "collector could not establish a bounded run window"
-    status = assess_run(status, len(manifest.get("reports") or []))
+    oracle = None
+    if CATALOG[issue_id]["runner"].get("oracle") == "redacted_candidate_v1" and \
+            status == "completed":
+        oracle = redacted_oracle(issue_id, stdout) or "unavailable"
+    status = assess_run(status, len(manifest.get("reports") or []), oracle)
     result = result_record(issue_id, workdir, status, binary=binary,
                            environment=environment, duration=duration,
                            iterations=iterations, manifest=manifest, triage=triage,
                            stdout=stdout, stderr=stderr, error=error,
-                           binary_sha256=binary_sha256)
+                           binary_sha256=binary_sha256, oracle=oracle)
     write_json(workdir / "result.json", result)
     return result
 
@@ -341,7 +387,8 @@ def run_batch(workdir: Path, duration: int, requested_iterations: int | None,
             entry = CATALOG[active]
             environment = summary.get("active_environment") or environment_check(
                 entry, host_architecture, host_version)
-            result = interrupted_issue(active, workdir / active, duration,
+            result = interrupted_issue(active, workdir / active,
+                                       limit_duration(entry, duration),
                                        limit_iterations(entry, requested_iterations),
                                        environment,
                                        summary.get("active_binary_sha256"))
@@ -385,7 +432,8 @@ def run_batch(workdir: Path, duration: int, requested_iterations: int | None,
             summary["active_environment"] = environment
             summary["active_binary_sha256"] = digest(binary)
             write_json(summary_path, summary, replace=True)
-            result = run_issue(issue_id, workdir / issue_id, duration,
+            result = run_issue(issue_id, workdir / issue_id,
+                               limit_duration(entry, duration),
                                limit_iterations(entry, requested_iterations),
                                environment)
             summary["results"].append({
@@ -461,7 +509,8 @@ def main() -> int:
         executed = [item for item in summary["results"]
                     if not item["status"].startswith("skipped_")]
         return 0 if executed and all(item["status"] in (
-            "not_reproduced_in_this_run", "unverified_panic_candidate")
+            "not_reproduced_in_this_run", "unverified_panic_candidate",
+            "unverified_disclosure_candidate")
             for item in executed) else 1
     entry = CATALOG[args.id]
     runner = entry["runner"]
@@ -481,13 +530,14 @@ def main() -> int:
     if not workdir_available(workdir):
         parser.error("workdir must be empty to preserve evidence from earlier runs")
     try:
-        result = run_issue(args.id, workdir, args.duration,
+        result = run_issue(args.id, workdir, limit_duration(entry, args.duration),
                            limit_iterations(entry, args.iterations), environment)
     except OSError as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result["status"] in ("not_reproduced_in_this_run",
-                                     "unverified_panic_candidate") else 1
+                                     "unverified_panic_candidate",
+                                     "unverified_disclosure_candidate") else 1
 
 
 if __name__ == "__main__":

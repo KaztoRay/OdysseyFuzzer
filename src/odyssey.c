@@ -25,6 +25,7 @@
 #define MAX_CASES 20000
 #define MAX_ACTIVE_SELECTORS 4096
 #define SEEN_SLOTS 131072
+#define STATUS_CACHE_SLOTS 64U
 #define CASE_MAGIC 0x4f445946U
 #define CASE_VERSION 2U
 #define CONTENT_FEEDBACK_NAMESPACE 1U
@@ -33,6 +34,8 @@
 #define DEFAULT_CONTENT_FEEDBACK_PROBES 4096U
 #define DEFAULT_CONTENT_FEEDBACK_BYTES 1024U
 #define CONTENT_FEEDBACK_MAX_ATTEMPTS 3U
+#define CONTENT_FEEDBACK_ALL_PROBES_PER_SELECTOR 128U
+#define CONTENT_FEEDBACK_ALL_CASES_PER_SELECTOR 32U
 #define ADAPTIVE_STAT_CAP 1000000U
 #define ADAPTIVE_UNIFORM_PERIOD 5U
 #define ADAPTIVE_CANDIDATES 4U
@@ -52,7 +55,7 @@ typedef struct {
     uint32_t checkpoint_every, type_max, success_bias;
     uint32_t output_feedback_selector, output_feedback_bytes;
     uint32_t output_feedback_limit, output_feedback_probes;
-    bool output_feedback_enabled, adaptive_selectors;
+    bool output_feedback_enabled, output_feedback_all, adaptive_selectors;
     uint64_t duration, iterations, seed;
 } config_t;
 
@@ -67,6 +70,7 @@ typedef struct {
     uint64_t seen[SEEN_SLOTS];
     uint64_t content_seen[SEEN_SLOTS], content_attempted[SEEN_SLOTS];
     uint8_t content_attempt_counts[SEEN_SLOTS], content_inflight[SEEN_SLOTS];
+    uint16_t *all_output_probes, *all_output_cases;
     size_t count, successful_count;
     uint32_t content_count, content_checks;
     uint64_t content_discoveries, content_save_errors;
@@ -74,7 +78,7 @@ typedef struct {
     selector_stats_t *selector_stats;
     pthread_mutex_t lock;
     volatile sig_atomic_t stop;
-    uint64_t executions, discoveries, errors, success_seed_uses;
+    uint64_t executions, discoveries, errors, success_seed_uses, status_cache_hits;
     uint64_t successes, unsupported, bad_arguments, other_returns;
     uint64_t confirmation_calls, unstable_content;
     uint64_t adaptive_uniform_calls, adaptive_guided_calls;
@@ -84,7 +88,8 @@ typedef struct {
 typedef struct {
     state_t *state;
     uint32_t id;
-    uint64_t rng, scheduled_cases;
+    uint64_t rng, scheduled_cases, status_cache_hits;
+    uint64_t status_cache[STATUS_CACHE_SLOTS];
 } worker_t;
 
 typedef struct {
@@ -203,7 +208,8 @@ static void usage(FILE *out) {
         "  --checkpoint-every N (1=durable, larger=faster), --type-max N,\n"
         "  --success-bias 0-100 (default 0; successful corpus selection chance),\n"
         "  --adaptive-selectors (opt-in; adaptive feedback scheduling with full-range exploration),\n"
-        "  --output-feedback-selector N (opt-in), --output-feedback-bytes N (default 1024),\n"
+        "  --output-feedback-selector N or --output-feedback-all (opt-in),\n"
+        "  --output-feedback-bytes N (default 1024),\n"
         "  --output-feedback-limit N (default 512), --output-feedback-probes N (default 4096)\n");
 }
 
@@ -438,7 +444,12 @@ static void load_corpus(state_t *s) {
         if (seen_has(table, tc.feedback)) continue;
         if (append_case(s, &tc, result_observed)) {
             seen_add(table, tc.feedback);
-            if (is_content_case(&tc)) s->content_count++;
+            if (is_content_case(&tc)) {
+                s->content_count++;
+                if (s->all_output_cases && tc.selector < s->cfg.selector_max &&
+                    s->all_output_cases[tc.selector] < CONTENT_FEEDBACK_ALL_CASES_PER_SELECTOR)
+                    s->all_output_cases[tc.selector]++;
+            }
             seed_selector_stats(s, &tc, result_observed);
         }
     }
@@ -571,6 +582,11 @@ static const uint64_t boundaries[] = {
     0xffff, 0x10000, 0xffffffff, UINT64_MAX, UINT64_MAX - 1
 };
 
+static bool output_feedback_selects(const config_t *cfg, uint32_t selector) {
+    return cfg->output_feedback_enabled && selector < cfg->selector_max &&
+        (cfg->output_feedback_all || selector == cfg->output_feedback_selector);
+}
+
 static uint32_t selector_candidate(worker_t *w) {
     state_t *s = w->state;
     if (s->active_count && rnd(w, 10) != 0)
@@ -584,7 +600,7 @@ static uint32_t choose_selector_with_preference(worker_t *w, uint32_t preferred,
     /* The adaptive path reserves one fifth of final inputs for uniform
      * exploration, so 5/16 of its guided inputs keeps the output selector's
      * original one-quarter forced share of final inputs. */
-    if (s->cfg.output_feedback_enabled &&
+    if (s->cfg.output_feedback_enabled && !s->cfg.output_feedback_all &&
         (s->cfg.adaptive_selectors ? rnd(w, 16) < 5 : rnd(w, 4) == 0))
         return s->cfg.output_feedback_selector;
     if (!s->cfg.adaptive_selectors || !s->selector_stats)
@@ -787,6 +803,11 @@ static void record_status_feedback(worker_t *w, testcase_t *tc, const response_t
     tc->feedback = feedback_key(tc, response->kr,
         response->scalar_count, response->byte_count);
     tc->reserved = 0;
+    size_t cache_slot = (size_t)mix(tc->feedback) & (STATUS_CACHE_SLOTS - 1U);
+    if (!s->cfg.adaptive_selectors && w->status_cache[cache_slot] == tc->feedback) {
+        w->status_cache_hits++;
+        return;
+    }
     pthread_mutex_lock(&s->lock);
     selector_stats_t *stats = s->cfg.adaptive_selectors && s->selector_stats &&
         tc->selector < s->cfg.selector_max ? &s->selector_stats[tc->selector] : NULL;
@@ -795,12 +816,13 @@ static void record_status_feedback(worker_t *w, testcase_t *tc, const response_t
         if (response->kr == KERN_SUCCESS)
             bounded_stat_add(&stats->successes, 1);
     }
-    if (!seen_has(s->seen, tc->feedback) && s->count < MAX_CASES) {
+    bool known = seen_has(s->seen, tc->feedback);
+    if (!known && s->count < MAX_CASES) {
         testcase_t persisted;
         int saved = save_case(s, tc, &persisted);
         if (saved >= 0) {
             if (append_case(s, &persisted, true)) {
-                mark_seen(s, tc->feedback);
+                known = mark_seen(s, tc->feedback);
                 if (saved == 1) {
                     s->discoveries++;
                     if (stats && rewardable_status(response->kr))
@@ -815,14 +837,15 @@ static void record_status_feedback(worker_t *w, testcase_t *tc, const response_t
             __sync_fetch_and_add(&s->errors, 1);
         }
     }
+    if (known && !s->cfg.adaptive_selectors)
+        w->status_cache[cache_slot] = tc->feedback;
     pthread_mutex_unlock(&s->lock);
 }
 
 static void record_content_feedback(worker_t *w, io_service_t service,
                                     const testcase_t *input, const response_t *response) {
     state_t *s = w->state;
-    if (!s->cfg.output_feedback_enabled ||
-        input->selector != s->cfg.output_feedback_selector ||
+    if (!output_feedback_selects(&s->cfg, input->selector) ||
         !response_content_valid(response)) return;
     uint32_t byte_limit = s->cfg.output_feedback_bytes;
     uint64_t key = content_feedback_key(input, response, byte_limit);
@@ -832,6 +855,9 @@ static void record_content_feedback(worker_t *w, io_service_t service,
     if (s->count < MAX_CASES &&
         s->content_discoveries < s->cfg.output_feedback_limit &&
         s->content_checks < s->cfg.output_feedback_probes &&
+        (!s->cfg.output_feedback_all ||
+         (s->all_output_probes[input->selector] < CONTENT_FEEDBACK_ALL_PROBES_PER_SELECTOR &&
+          s->all_output_cases[input->selector] < CONTENT_FEEDBACK_ALL_CASES_PER_SELECTOR)) &&
         !seen_has(s->content_seen, key)) {
         attempt_slot = content_attempt_slot(s, key);
         if (attempt_slot < SEEN_SLOTS &&
@@ -840,6 +866,8 @@ static void record_content_feedback(worker_t *w, io_service_t service,
             s->content_attempt_counts[attempt_slot]++;
             s->content_inflight[attempt_slot] = 1;
             s->content_checks++;
+            if (s->cfg.output_feedback_all)
+                s->all_output_probes[input->selector]++;
             candidate = true;
         }
     }
@@ -862,6 +890,8 @@ static void record_content_feedback(worker_t *w, io_service_t service,
     pthread_mutex_lock(&s->lock);
     if (s->count < MAX_CASES &&
         s->content_discoveries < s->cfg.output_feedback_limit &&
+        (!s->cfg.output_feedback_all ||
+         s->all_output_cases[tc.selector] < CONTENT_FEEDBACK_ALL_CASES_PER_SELECTOR) &&
         !seen_has(s->content_seen, key)) {
         testcase_t persisted;
         int saved = save_case(s, &tc, &persisted);
@@ -869,6 +899,9 @@ static void record_content_feedback(worker_t *w, io_service_t service,
             if (append_case(s, &persisted, true)) {
                 seen_add(s->content_seen, key);
                 s->content_count++;
+                if (s->cfg.output_feedback_all &&
+                    s->all_output_cases[tc.selector] < CONTENT_FEEDBACK_ALL_CASES_PER_SELECTOR)
+                    s->all_output_cases[tc.selector]++;
                 if (saved == 1) {
                     s->content_discoveries++;
                     s->discoveries++;
@@ -965,17 +998,37 @@ static void print_stats(state_t *s) {
     fprintf(stderr, "executions=%" PRIu64 " rate=%.1f/s corpus=%zu successful_corpus=%zu new=%" PRIu64
         " success_seed_uses=%" PRIu64 " success=%" PRIu64
         " unsupported=%" PRIu64 " bad_argument=%" PRIu64
-        " other=%" PRIu64 " errors=%" PRIu64 "\n",
+        " other=%" PRIu64 " errors=%" PRIu64
+        " status_cache_hits=%" PRIu64 "\n",
         execs, ms ? (double)execs * 1000 / ms : 0, count, successful_count,
         discoveries, success_seed_uses, s->successes, s->unsupported,
-        s->bad_arguments, s->other_returns, s->errors);
-    if (s->cfg.output_feedback_enabled)
-        fprintf(stderr, "output_selector=%u output_corpus=%u output_new=%" PRIu64
-            " output_probes=%u/%u confirmation_calls=%" PRIu64
-            " unstable_output=%" PRIu64 " output_save_errors=%" PRIu64 "\n",
-            s->cfg.output_feedback_selector, content_count, content_discoveries,
-            content_checks, s->cfg.output_feedback_probes,
-            s->confirmation_calls, s->unstable_content, content_save_errors);
+        s->bad_arguments, s->other_returns, s->errors, s->status_cache_hits);
+    if (s->cfg.output_feedback_enabled) {
+        if (s->cfg.output_feedback_all) {
+            uint32_t probed_selectors = 0, corpus_selectors = 0;
+            for (uint32_t i = 0; i < s->cfg.selector_max; i++) {
+                probed_selectors += s->all_output_probes[i] != 0;
+                corpus_selectors += s->all_output_cases[i] != 0;
+            }
+            fprintf(stderr, "output_mode=all output_corpus=%u output_new=%" PRIu64
+                " output_probes=%u/%u confirmation_calls=%" PRIu64
+                " unstable_output=%" PRIu64 " output_save_errors=%" PRIu64
+                " output_probed_selectors=%u output_corpus_selectors=%u"
+                " per_selector_probe_limit=%u per_selector_case_limit=%u\n",
+                content_count, content_discoveries, content_checks,
+                s->cfg.output_feedback_probes, s->confirmation_calls,
+                s->unstable_content, content_save_errors, probed_selectors,
+                corpus_selectors, CONTENT_FEEDBACK_ALL_PROBES_PER_SELECTOR,
+                CONTENT_FEEDBACK_ALL_CASES_PER_SELECTOR);
+        } else {
+            fprintf(stderr, "output_selector=%u output_corpus=%u output_new=%" PRIu64
+                " output_probes=%u/%u confirmation_calls=%" PRIu64
+                " unstable_output=%" PRIu64 " output_save_errors=%" PRIu64 "\n",
+                s->cfg.output_feedback_selector, content_count, content_discoveries,
+                content_checks, s->cfg.output_feedback_probes,
+                s->confirmation_calls, s->unstable_content, content_save_errors);
+        }
+    }
     if (s->cfg.adaptive_selectors) {
         uint32_t attempted = 0, reachable = 0, status_feedback = 0, output_feedback = 0;
         for (uint32_t i = 0; i < s->cfg.selector_max; i++) {
@@ -1037,7 +1090,18 @@ static int fuzz(config_t cfg) {
             write_run_end(cfg.dir, 1); return 1;
         }
     }
+    if (cfg.output_feedback_all) {
+        s->all_output_probes = calloc(cfg.selector_max, sizeof(*s->all_output_probes));
+        s->all_output_cases = calloc(cfg.selector_max, sizeof(*s->all_output_cases));
+        if (!s->all_output_probes || !s->all_output_cases) {
+            free(s->all_output_probes); free(s->all_output_cases);
+            free(s->selector_stats);
+            pthread_mutex_destroy(&s->lock); free(s);
+            write_run_end(cfg.dir, 1); return 1;
+        }
+    }
     if (!load_selectors(s)) {
+        free(s->all_output_probes); free(s->all_output_cases);
         free(s->selector_stats);
         pthread_mutex_destroy(&s->lock); free(s); write_run_end(cfg.dir, 1); return 1;
     }
@@ -1054,6 +1118,7 @@ static int fuzz(config_t cfg) {
     if (!threads || !workers) {
         free(threads); free(workers);
         for (size_t i = 0; i < s->count; i++) free(s->corpus[i]);
+        free(s->all_output_probes); free(s->all_output_cases);
         free(s->selector_stats);
         pthread_mutex_destroy(&s->lock); free(s); write_run_end(cfg.dir, 1); return 1;
     }
@@ -1067,10 +1132,13 @@ static int fuzz(config_t cfg) {
         started_workers++;
     }
     for (uint32_t i = 0; i < started_workers; i++) pthread_join(threads[i], NULL);
+    for (uint32_t i = 0; i < started_workers; i++)
+        s->status_cache_hits += workers[i].status_cache_hits;
     print_stats(s);
     int result = s->errors || launch_error ? 1 : 0;
     if (!write_run_end(cfg.dir, result)) result = 1;
     for (size_t i = 0; i < s->count; i++) free(s->corpus[i]);
+    free(s->all_output_probes); free(s->all_output_cases);
     free(s->selector_stats);
     pthread_mutex_destroy(&s->lock);
     free(threads); free(workers); free(s);
@@ -1106,6 +1174,13 @@ static int replay(const config_t *cfg, const char *path) {
 
 static int selftest(void) {
     if (!scheduler_policy_selftest()) return 1;
+    config_t output_cfg = {.selector_max=64, .output_feedback_enabled=true,
+        .output_feedback_selector=3};
+    if (!output_feedback_selects(&output_cfg, 3) ||
+        output_feedback_selects(&output_cfg, 4)) return 1;
+    output_cfg.output_feedback_all = true;
+    if (!output_feedback_selects(&output_cfg, 4) ||
+        output_feedback_selects(&output_cfg, 64)) return 1;
     state_t *s = calloc(1, sizeof(*s));
     if (!s) return 1;
     s->cfg.selector_max = 256; s->cfg.max_bytes = MAX_BYTES; s->cfg.max_scalars = MAX_SCALARS;
@@ -1215,6 +1290,11 @@ static int selftest(void) {
     s->selector_stats = NULL;
     uint64_t k = feedback_key(s->corpus[0], KERN_SUCCESS, 0, 0);
     if (!mark_seen(s, k) || mark_seen(s, k)) return 1;
+    response_t cached_response = {.kr=KERN_SUCCESS};
+    testcase_t cached_input = *s->corpus[0];
+    record_status_feedback(&w, &cached_input, &cached_response);
+    record_status_feedback(&w, &cached_input, &cached_response);
+    if (w.status_cache_hits != 1 || cached_input.feedback != k) return 1;
     char temp[] = "/tmp/odyssey-selftest.XXXXXX";
     if (!mkdtemp(temp)) return 1;
     snprintf(s->cfg.dir, sizeof(s->cfg.dir), "%s", temp);
@@ -1326,6 +1406,7 @@ int main(int argc, char **argv) {
         .output_feedback_probes=DEFAULT_CONTENT_FEEDBACK_PROBES};
     cfg.type_max = 4;
     bool duration_set = false, iterations_set = false, feedback_tuning_set = false;
+    bool output_selector_set = false;
     const char *case_path = NULL;
     static struct option opts[] = {
         {"class", required_argument, 0, 'c'}, {"name", required_argument, 0, 'n'},
@@ -1343,6 +1424,7 @@ int main(int argc, char **argv) {
         {"success-bias", required_argument, 0, 'P'},
         {"adaptive-selectors", no_argument, 0, 'A'},
         {"output-feedback-selector", required_argument, 0, 'O'},
+        {"output-feedback-all", no_argument, 0, 'U'},
         {"output-feedback-bytes", required_argument, 0, 'Y'},
         {"output-feedback-limit", required_argument, 0, 'L'},
         {"output-feedback-probes", required_argument, 0, 'R'},
@@ -1360,6 +1442,7 @@ int main(int argc, char **argv) {
         if (opt == 'f') { case_path = optarg; continue; }
         if (opt == 'F') { if (strlen(optarg) >= sizeof(cfg.selector_file)) return 2; strcpy(cfg.selector_file, optarg); continue; }
         if (opt == 'A') { cfg.adaptive_selectors = true; continue; }
+        if (opt == 'U') { cfg.output_feedback_enabled = true; cfg.output_feedback_all = true; continue; }
         if (!parse_u64(optarg, &num)) { fprintf(stderr, "Invalid number: %s\n", optarg); return 2; }
         switch (opt) {
         case 't': if (num > UINT32_MAX) return 2; cfg.open_type = (uint32_t)num; break;
@@ -1378,6 +1461,7 @@ int main(int argc, char **argv) {
             if (num >= 65536) return 2;
             cfg.output_feedback_selector = (uint32_t)num;
             cfg.output_feedback_enabled = true;
+            output_selector_set = true;
             break;
         case 'Y':
             if (num < 1 || num > MAX_BYTES) return 2;
@@ -1398,10 +1482,14 @@ int main(int argc, char **argv) {
         }
     }
     if (feedback_tuning_set && !cfg.output_feedback_enabled) {
-        fprintf(stderr, "--output-feedback-selector is required with output feedback tuning\n");
+        fprintf(stderr, "--output-feedback-selector or --output-feedback-all is required with output feedback tuning\n");
         return 2;
     }
-    if (cfg.output_feedback_enabled && cfg.output_feedback_selector >= cfg.selector_max) {
+    if (cfg.output_feedback_all && output_selector_set) {
+        fprintf(stderr, "Choose either --output-feedback-selector or --output-feedback-all\n");
+        return 2;
+    }
+    if (output_selector_set && cfg.output_feedback_selector >= cfg.selector_max) {
         fprintf(stderr, "Output feedback selector must be below --selector-max\n");
         return 2;
     }

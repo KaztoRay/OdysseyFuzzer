@@ -2,7 +2,7 @@
 
 **English** · [한국어](README.ko.md) · [日本語](README.ja.md)
 
-OdysseyFuzzer exercises IOKit user clients, public IOSurface APIs, kqueue events, Mach VM calls, Mach port messages, and AF_UNIX socket operations that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. The kqueue fuzzer mutates bounded event registration and trigger sequences. The Mach VM fuzzer mutates memory mapping operations on its own task. The experimental Mach port fuzzer mutates messaging and rights on ports created in its own task. The UNIX socket fuzzer mutates local socket pair operations, including descriptor passing. They use return values and observable behavior as black box feedback rather than kernel code coverage.
+OdysseyFuzzer exercises IOKit user clients, public IOSurface APIs, kqueue events, Mach VM calls, Mach port messages, and AF_UNIX socket operations that reach the macOS XNU kernel. The generic fuzzer mutates `IOConnectCallMethod` inputs for a selected service and open type. The IOSurface fuzzer creates surfaces and tests locking, plane access, lookup, individual and bulk property serialization, Mach port sharing, use counts, and purgeable state transitions. The kqueue fuzzer mutates bounded event registration and trigger sequences. The Mach VM fuzzer mutates memory mapping operations on its own task. The experimental Mach port fuzzer mutates messaging and rights on ports created in its own task. The UNIX socket fuzzer mutates local socket pair operations, including descriptor passing. A separate ImageIO fuzzer targets userland image decoding. These fuzzers use return values and observable behavior as black box feedback rather than code coverage.
 
 [BOUNTY.md](BOUNTY.md) explains how results relate to Apple Security Bounty categories and evidence requirements. [RESULTS.md](RESULTS.md) records measurements from the dedicated test Mac. [known/README.md](known/README.md) documents disclosed issue regressions and duplicate handling.
 
@@ -179,7 +179,7 @@ The generic IOKit fuzzer also accepts `--success-bias 0-100` (default `0`). When
 
 ### Output content feedback
 
-The generic IOKit fuzzer can opt in to output content feedback for one selector with `--output-feedback-selector N` (where `N` is below `--selector-max`). For successful calls with output, it hashes the initialized scalar values and up to `--output-feedback-bytes` returned bytes (default 1024). It confirms a new output against the same input on two fresh user-client connections before saving a separate `corpus/c<hash>.case`. `--output-feedback-limit` caps new output cases (default 512), and `--output-feedback-probes` caps confirmation attempts (default 4096); these tuning options require the selector option.
+The generic IOKit fuzzer can opt in to output content feedback for one selector with `--output-feedback-selector N` (where `N` is below `--selector-max`), or for all configured selectors with `--output-feedback-all`. These choices are mutually exclusive. For successful calls with output, it hashes the initialized scalar values and up to `--output-feedback-bytes` returned bytes (default 1024). It confirms a new output against the same input on two fresh user-client connections before saving a separate `corpus/c<hash>.case`. `--output-feedback-limit` caps new output cases globally (default 512), and `--output-feedback-probes` caps confirmation attempts globally (default 4096); either mode is required for these tuning options. All-selector mode also allows at most 128 confirmation probes and 32 retained output cases per selector, including cases loaded from the corpus. Confirmation calls can reduce raw throughput.
 
 ```sh
 ./build/odyssey-fuzz fuzz \
@@ -192,13 +192,24 @@ The generic IOKit fuzzer can opt in to output content feedback for one selector 
 
 The dedicated test Mac is offline, so this option still awaits remote build and validation. A distinct or confirmed output is an observation, not evidence of a vulnerability.
 
+For all-selector feedback in a campaign, add `--output-feedback-all` to `scripts/campaign.py`; it forwards the option to every target run. This mode does not force any one selector in the input scheduler. Its summary reports `output_mode=all`, the numbers of probed selectors and selectors represented in the output corpus, and both per-selector limits.
+
 ### Adaptive selector scheduling
 
 Add `--adaptive-selectors` to the generic IOKit fuzzer to spend more calls on selectors that have produced successful calls or new status or confirmed output feedback. It reads existing corpus results at startup and updates bounded per-selector statistics as it runs. Every fifth final input from each worker selects uniformly across the full configured selector range, so selectors outside a supplied selector file remain in the search. The default selection behavior is unchanged when the flag is absent. The flag is also accepted by `scripts/campaign.py` and forwarded to each target run. This source-only change has not yet been built, benchmarked, or validated on the dedicated Mac.
 
+With `--adaptive-selectors` off, each worker also uses a 64-slot exact-key cache for status feedback already recorded in the shared corpus. Cache hits avoid the shared corpus lock and appear as `status_cache_hits` in the summary. No throughput gain has been measured for this change.
+
 ```sh
 python3 scripts/campaign.py --targets targets/macos-kernel.tsv \
   --per-target-seconds 60 --workers 2 --cycles 1 --adaptive-selectors
+```
+
+The separate `--adaptive-targets` campaign option uses the last four completed runs per target to rank recent new feedback per second. With at least five targets and useful history, at least one quarter of each cycle's slots explore targets in rotating order; the remaining slots favor recent feedback. If history is absent, it runs every target once. Each run records its scheduling decision in `selection.json`. This heuristic is based on black box feedback, not kernel coverage, and has no measured throughput or discovery gain yet.
+
+```sh
+python3 scripts/campaign.py --targets targets/macos-kernel.tsv \
+  --per-target-seconds 60 --cycles 2 --adaptive-targets --output-feedback-all
 ```
 
 Without adaptive scheduling, pass newline separated selector numbers in `--selector-file` to spend 90% of calls on those selectors while still exploring the full range. Input sizes favor common structure lengths. `profile --class CLASS --type N --selector-max 64` records empty-input results for one service and prints each selector before calling it. A return-code difference alone is not a validated security issue.
@@ -216,6 +227,21 @@ The [macOS 26A434 profile snapshot](profiles/macos-26A434/README.md) stores isol
 python3 scripts/summarize-profiles.py profiles/macos-26A434/profile-*.tsv
 ```
 
+### ImageIO userland decoding
+
+`odyssey-imageio` mutates image bytes and exercises ImageIO source creation, properties, thumbnails, and bounded drawing in the fuzzer process. Built-in seeds cover PNG, TIFF, GIF, and JPEG; HEIC is attempted when the host can encode it. Supply additional regular image files of 1–16,384 bytes with repeatable `--seed-file FILE` options. This is a userland parser target; an ImageIO process crash is distinct from a kernel panic.
+
+```sh
+./build/odyssey-imageio fuzz --duration 60 --workdir runs/imageio-001
+./build/odyssey-imageio replay \
+  --case runs/imageio-001/pending-imageio-PID.case \
+  --workdir runs/imageio-replay-001
+python3 scripts/collect-userland-crashes.py runs/imageio-001
+python3 scripts/triage-userland.py runs --list
+```
+
+Replace `PID` with the name actually written in the run directory. Each saved case contains its image bytes, so replay does not need the original seed file. Replay reports `expected_feedback` and `match=yes|no` for a corpus case; a pending case without recorded feedback reports `match=not_recorded`. Use a fresh work directory for each fuzz or replay run; copy a prior corpus into a new directory to continue from it. Before each decode, the pending case is written, and `--checkpoint-every 1` synchronizes it by default. A larger interval may increase throughput but can lose the last input in a crash. The collector copies matching `odyssey-imageio` `.crash` or `.ips` reports and pending cases from the run's time window into `userland-crashes/reports/` and `userland-crashes/inputs/`, with immutable manifests under `userland-crashes/collections/`. The triage tool groups reports by a supported exception and three stable stack frames, falling back to exact report identity, and retains separate run observations. A pending input and a report in the same time window do not prove that input caused the crash.
+
 ## Collect panic reports
 
 After a reboot, collect reports on the test Mac before starting the next fuzzing run:
@@ -230,7 +256,7 @@ Run `python3 scripts/triage-findings.py runs --list` to see grouped findings, or
 
 ## Previously disclosed issue regressions
 
-The catalog in `known/known_issues.json` lists a small set of publicly disclosed paths: an IOSurface concurrent call path (`CVE-2024-44285`), an AF_UNIX datagram path (`CVE-2024-27815`), and an AppleKeyStore connection lifetime race (`CVE-2026-20637`). These are bounded probes, not a complete collection of known vulnerabilities. Build and run them only on the dedicated Mac over SSH after it is restored.
+The catalog in `known/known_issues.json` lists four publicly disclosed paths: an IOSurface concurrent call path (`CVE-2024-44285`), an AF_UNIX datagram path (`CVE-2024-27815`), an AppleKeyStore connection lifetime race (`CVE-2026-20637`), and an AIO/kqueue saved-data information disclosure path (`CVE-2026-84530`). [Apple lists the last issue in the macOS Tahoe 26.7 security update](https://support.apple.com/en-us/149042). `build/known-84530` runs for at most five seconds and prints redacted `candidate|not_observed|unavailable` observations; a candidate is unverified. These bounded probes are not a complete collection of known vulnerabilities. Build and run them only on the dedicated Mac over SSH after it is restored.
 
 ```sh
 make test
@@ -248,9 +274,9 @@ python3 scripts/known-regression.py run-all --duration 5 \
   --workdir runs/known/batch-001 --resume
 ```
 
-`run-all` checks the documented architecture and OS range of each case, skips cases outside it, and writes `summary.json` plus a separate evidence directory and `result.json` for each executed case. Resume preserves the interrupted case as unverified evidence instead of replaying it. The AF_UNIX public reproducer was verified only on x86_64 Sonoma 14.2–14.4, and the AppleKeyStore public test range is arm64 macOS 26.1–26.2; the previously profiled arm64 macOS 27.0.1 Mac would skip both. An explicit single-case attempt outside a documented range requires `--allow-outside-verified-environment` and does not verify applicability.
+`run-all` checks a case's documented architecture and OS range when one exists, skips cases outside it, and writes `summary.json` plus a separate evidence directory and `result.json` for each executed case. Resume preserves the interrupted case as unverified evidence instead of replaying it. The AF_UNIX public reproducer was verified only on x86_64 Sonoma 14.2–14.4, and the AppleKeyStore public test range is arm64 macOS 26.1–26.2; the previously profiled arm64 macOS 27.0.1 Mac would skip both. The [public macOS AIO/kqueue source](https://github.com/vschko/CaseStudies/blob/main/CVE-2026-84530/poc-macos.c) states no verified Mac build or architecture, so the batch may attempt that case without an environment range; this does not verify applicability. An explicit single-case attempt outside a documented range requires `--allow-outside-verified-environment`.
 
-`not_reproduced_in_this_run` means no panic report was observed in that run. A report produces `unverified_panic_candidate`; the test path and a report alone do not establish a CVE match or a post-fix regression. Triage assigns a disclosed CVE only when a reviewed exact panic signature in the catalog matches and the report has a bounded run window. There are no such reviewed signatures in the catalog yet. Generic faults are deduplicated by exact report content; distinctive panic messages require matching kernel extension context before nonidentical reports are grouped. Review the full report, OS version, and reproducer before any vulnerability claim. The new batch runner and the AF_UNIX and AppleKeyStore probes are source-only changes awaiting the dedicated Mac's return.
+`not_reproduced_in_this_run` means no panic report was observed in that run. A report produces `unverified_panic_candidate`; the test path and a report alone do not establish a CVE match or a post-fix regression. For the AIO/kqueue probe, redacted `candidate`, `unavailable`, and `not_observed` map to `unverified_disclosure_candidate`, `oracle_unavailable`, and `not_reproduced_in_this_run` when no panic report is present. None establishes a CVE match. Triage assigns a disclosed CVE only when a reviewed exact panic signature in the catalog matches and the report has a bounded run window. There are no such reviewed signatures in the catalog yet. Generic faults are deduplicated by exact report content; distinctive panic messages require matching kernel extension context before nonidentical reports are grouped. Review the full report, OS version, and reproducer before any vulnerability claim. The batch runner and AF_UNIX, AppleKeyStore, and AIO/kqueue probes await a build and runtime check on the dedicated Mac.
 
 ## Remote smoke test
 
