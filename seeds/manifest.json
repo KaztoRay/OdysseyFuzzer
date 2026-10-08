@@ -1,0 +1,14 @@
+{
+  "archives": [
+    {
+      "path": "iosurface-2026-10-08.tar.gz",
+      "sha256": "ddd532c2e0cb5e799a559cfc44b42bfc0d5adc5ad23d40e2fda1d0a65fd1f0b6",
+      "case_count": 3696,
+      "case_format_version": 2,
+      "source_code_commit": "a5d3074",
+      "source_macos_version": "27.0.1",
+      "source_macos_build": "26A434",
+      "description": "IOSurface structured API feedback cases from the dedicated test Mac."
+    }
+  ]
+}

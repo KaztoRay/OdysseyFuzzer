@@ -50,6 +50,13 @@ Use the structured IOSurface fuzzer to exercise its API paths. Explicit allocati
 
 Run multiple processes with `python3 scripts/surface-campaign.py --workers 2 --duration 300`. Workers keep separate pending inputs and share a corpus directory. At startup, older IOSurface cases that satisfy current size limits are replayed once to record whether they created a surface. Cases that succeeded are then selected more often for mutation. Older cases that exceed the new limits stay on disk but are skipped.
 
+A versioned snapshot of 3,696 IOSurface cases is stored in `seeds/` with a SHA-256 manifest. Import it into a new work directory to continue from the collected feedback. The importer verifies the bundled archive against the manifest. Existing identical cases are skipped, and conflicting files are never overwritten.
+
+```sh
+python3 scripts/import-corpus.py --archive seeds/iosurface-2026-10-08.tar.gz \
+  --workdir runs/IOSurface-structured
+```
+
 Use the campaign runner to rotate across clients. It maintains a separate corpus for each target; `--cycles 0` runs until stopped. The default target file contains Apple IOKit entry points observed on the dedicated test Mac.
 
 ```sh

@@ -22,6 +22,7 @@
 #define CASE_VERSION 2U
 #define MAX_CASES 10000
 #define MAX_ALLOC (1024U * 1024U)
+#define SEEN_SLOTS 32768U
 #define RESULT_OBSERVED (1U << 31)
 
 typedef struct {
@@ -47,6 +48,7 @@ typedef struct {
 static volatile sig_atomic_t stop_requested;
 static surface_case_t *corpus[MAX_CASES];
 static uint32_t corpus_count;
+static uint64_t feedback_seen[SEEN_SLOTS];
 static uint64_t rng_state;
 
 static void on_signal(int sig) { (void)sig; stop_requested = 1; }
@@ -63,6 +65,29 @@ static uint64_t rand64(void) {
 }
 
 static uint32_t rnd(uint32_t max) { return max ? (uint32_t)(rand64() % max) : 0; }
+
+static bool feedback_present(uint64_t key) {
+    if (!key) key = 1;
+    size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
+    for (size_t i = 0; i < SEEN_SLOTS; i++) {
+        if (feedback_seen[slot] == key) return true;
+        if (!feedback_seen[slot]) return false;
+        slot = (slot + 1) & (SEEN_SLOTS - 1);
+    }
+    return false;
+}
+
+static void feedback_add(uint64_t key) {
+    if (!key) key = 1;
+    size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
+    for (size_t i = 0; i < SEEN_SLOTS; i++) {
+        if (!feedback_seen[slot] || feedback_seen[slot] == key) {
+            feedback_seen[slot] = key;
+            return;
+        }
+        slot = (slot + 1) & (SEEN_SLOTS - 1);
+    }
+}
 
 static bool make_dir(const char *path) {
     char tmp[1200];
@@ -151,7 +176,10 @@ static void load_corpus(const config_t *cfg) {
         snprintf(file, sizeof(file), "%s/%s", path, ent->d_name);
         surface_case_t *tc = malloc(sizeof(*tc));
         if (!tc) break;
-        if (read_case(file, tc)) corpus[corpus_count++] = tc;
+        if (read_case(file, tc)) {
+            corpus[corpus_count++] = tc;
+            if (tc->feedback) feedback_add(tc->feedback);
+        }
         else free(tc);
     }
     closedir(dir);
@@ -394,11 +422,6 @@ static uint64_t feedback_key(const result_t *r) {
         ((uint64_t)r->lock_result << 32));
 }
 
-static bool known_feedback(uint64_t key) {
-    for (uint32_t i = 0; i < corpus_count; i++) if (corpus[i]->feedback == key) return true;
-    return false;
-}
-
 static uint64_t now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -455,6 +478,10 @@ int main(int argc, char **argv) {
     }
     rng_state = mix(cfg.seed);
     if (!strcmp(argv[1], "selftest")) {
+        if (feedback_present(0x1234) || feedback_present(0x5678)) return 1;
+        feedback_add(0x1234);
+        feedback_add(0x1234);
+        if (!feedback_present(0x1234) || feedback_present(0x5678)) return 1;
         for (unsigned i = 0; i < 100000; i++) {
             surface_case_t tc;
             generate(&tc);
@@ -526,13 +553,14 @@ int main(int argc, char **argv) {
         created += r.created;
         locked += r.locked;
         uint64_t key = feedback_key(&r);
-        if (!known_feedback(key) && corpus_count < MAX_CASES) {
+        if (!feedback_present(key) && corpus_count < MAX_CASES) {
             tc.feedback = key;
             surface_case_t *copy = malloc(sizeof(*copy));
             if (copy) {
                 *copy = tc;
                 if (save_case(&cfg, copy)) {
                     corpus[corpus_count++] = copy;
+                    feedback_add(key);
                     new_cases++;
                 } else free(copy);
             }
