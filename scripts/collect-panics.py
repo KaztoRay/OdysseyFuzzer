@@ -178,6 +178,9 @@ def main() -> None:
         elif run_info.get("class") == "MachVMUserAPI":
             replay = ["./build/odyssey-machvm", "replay", "--case", str(destination),
                       "--workdir", str(run_dir)]
+        elif run_info.get("class") == "MachPortUserAPI":
+            replay = ["./build/odyssey-machport", "replay", "--case", str(destination),
+                      "--workdir", str(run_dir)]
         elif run_info.get("class") == "UnixSocketPublicAPI":
             replay = ["./build/odyssey-unixsock", "replay", "--case", str(destination),
                       "--workdir", str(run_dir)]

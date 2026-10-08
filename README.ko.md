@@ -2,7 +2,7 @@
 
 [English](README.md) · **한국어** · [日本語](README.ja.md)
 
-macOS XNU로 이어지는 IOKit 사용자 클라이언트, IOSurface API, kqueue 이벤트, Mach VM 호출, AF_UNIX 소켓 작업을 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 표면을 만들고 잠금, 평면 접근, 조회, 단건·일괄 속성 직렬화, Mach 포트 공유, 사용 횟수, purge 상태 전이를 시험합니다. kqueue 퍼저는 제한된 이벤트 등록·발생 순서를 변이합니다. Mach VM 퍼저는 자기 프로세스의 메모리 매핑 작업을 변이합니다. UNIX 소켓 퍼저는 파일 디스크립터 전달을 포함한 로컬 소켓 쌍 작업을 변이합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
+macOS XNU로 이어지는 IOKit 사용자 클라이언트, IOSurface API, kqueue 이벤트, Mach VM 호출, Mach 포트 메시지, AF_UNIX 소켓 작업을 퍼징합니다. 범용 퍼저는 서비스·오픈 타입을 선택해 `IOConnectCallMethod` 입력을 변이합니다. IOSurface 퍼저는 표면을 만들고 잠금, 평면 접근, 조회, 단건·일괄 속성 직렬화, Mach 포트 공유, 사용 횟수, purge 상태 전이를 시험합니다. kqueue 퍼저는 제한된 이벤트 등록·발생 순서를 변이합니다. Mach VM 퍼저는 자기 프로세스의 메모리 매핑 작업을 변이합니다. 실험 단계의 Mach 포트 퍼저는 자기 태스크에서 만든 포트의 메시지와 권한을 변이합니다. UNIX 소켓 퍼저는 파일 디스크립터 전달을 포함한 로컬 소켓 쌍 작업을 변이합니다. 커널 내부 코드 커버리지 대신 반환값과 동작 결과를 블랙박스 피드백으로 사용합니다.
 
 Apple Security Bounty의 분류 및 제출 증빙과의 관계는 [BOUNTY.md](BOUNTY.md)에 정리했습니다.
 전용 Mac에서 측정한 실행 결과는 [RESULTS.md](RESULTS.md)에 기록합니다.
@@ -10,7 +10,7 @@ Apple Security Bounty의 분류 및 제출 증빙과의 관계는 [BOUNTY.md](BO
 
 ## 빌드와 점검
 
-macOS와 Xcode Command Line Tools가 필요합니다.
+macOS와 Xcode Command Line Tools가 필요합니다. 빌드, 점검, 재실행, 퍼징은 로컬 PC가 아닌 전용 테스트 Mac에 SSH로 접속해 실행하세요.
 
 ```sh
 make test
@@ -93,8 +93,11 @@ python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.t
 
 AF_UNIX 소켓 퍼저는 크기를 제한한 비차단 스트림·데이터그램 소켓 쌍을 사용합니다. `SCM_RIGHTS` 파일 디스크립터 전달을 포함한 `sendmsg`/`recvmsg`, 소켓 옵션, 종료·닫기, 소켓 쌍 재생성, 대기 시간이 0인 `poll`을 조합합니다. 사례 하나는 256바이트, 최대 24단계입니다. 소켓 경로나 네트워크 상대를 바인딩하지 않습니다. 매 실행 전에 직전 입력을 `pending-unixsock-<PID>.case`에 저장하고 관찰 가능한 새 특징이 있는 사례를 보관합니다. 퍼징 실행마다 새 작업 디렉터리를 사용하세요.
 
+새 v2 사례가 `SCM_RIGHTS`를 보낼 때는 기본적으로 `/dev/null` 파일 디스크립터를 전달합니다. `--socket-rights`를 지정하면 생성 사례 하나에서 살아 있는 소켓 끝점 최대 하나를 `SCM_RIGHTS`로 전달할 수 있습니다. 이 선택은 사례에 기록되어 재실행에도 적용됩니다. 기존 v1 사례는 원래 재실행 동작을 유지합니다. 전용 Mac이 오프라인이므로 새 v2 모드는 아직 SSH에서 빌드하거나 테스트하지 못했습니다.
+
 ```sh
 ./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
+./build/odyssey-unixsock fuzz --duration 60 --socket-rights --workdir runs/unixsock-rights
 ./build/odyssey-unixsock replay --case PATH --workdir runs/unixsock-replay
 ```
 
@@ -106,6 +109,26 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
 ```
 
 원격 빌드와 자체 검사, 코퍼스 도구의 Python 검사 8개는 통과했습니다. 첫 1,000건 UNIX 소켓 스모크 검사 직후 전용 Mac이 응답하지 않아 해당 검사의 결과와 관련 패닉 여부는 조사 중입니다. 이를 성공한 스모크 검사나 취약점 증거로 해석하지 마세요.
+
+실험 단계의 Mach 포트 퍼저는 자기 태스크에 할당한 수신·전송 권한으로 상태 전이를 시험합니다. 단계별로 권한을 할당·삽입·해제·파괴·재생성하고, 크기를 제한한 인라인 또는 외부 메모리(OOL) 메시지를 보내고 받으며, 큐 한도를 설정하고 참조 수를 조회합니다. 포트 슬롯은 최대 8개이고, 사례는 256바이트에 최대 24단계입니다. 송수신 대기 시간은 0이며 사례마다 포트를 정리합니다. 다른 태스크의 포트에는 접근하지 않습니다. 전용 Mac이 오프라인이므로 이 새 퍼저도 아직 SSH에서 빌드하거나 테스트하지 못했습니다.
+
+실행마다 새 작업 디렉터리를 사용하세요. 퍼저는 각 사례 실행 전에 `pending-machport-<PID>.case`를 쓰고 관찰 가능한 새 특징이 있는 사례를 `workdir/corpus/`에 보관합니다. 기본값 `--checkpoint-every 1`은 사례마다 직전 입력 파일을 디스크에 동기화합니다. 64 또는 256처럼 값을 높이면 처리량이 늘 수 있지만, 패닉으로 실행이 끊길 때 마지막 입력을 잃을 수 있습니다. 재실행 시 저장된 피드백과 새 피드백을 비교해 일치 여부를 출력합니다.
+
+```sh
+./build/odyssey-machport fuzz --duration 60 --workdir runs/machport-first
+./build/odyssey-machport fuzz --duration 60 --checkpoint-every 64 \
+  --seed-corpus runs/machport-first/corpus --workdir runs/machport-next
+./build/odyssey-machport replay --case PATH --workdir runs/machport-replay
+```
+
+저장된 스냅샷에서 재개하려면 `scripts/machport-corpus.py`로 새 작업 디렉터리에 가져온 뒤 해당 `corpus/`를 다음 실행의 읽기 전용 `--seed-corpus`로 지정합니다. 가져오기 도구는 256바이트 사례, 파일명, 피드백, 파일 충돌을 검증하고 `--expected-sha256`으로 알려진 압축 파일 해시도 확인할 수 있습니다. 새 스냅샷은 `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz`로 만듭니다. 아직 제공되는 Mach 포트 스냅샷은 없습니다.
+
+```sh
+python3 scripts/machport-corpus.py import --archive ARCHIVE.tar.gz \
+  --workdir runs/machport-seeds
+./build/odyssey-machport fuzz --duration 60 \
+  --seed-corpus runs/machport-seeds/corpus --workdir runs/machport-from-archive
+```
 
 Mach VM 퍼저는 자기 프로세스의 익명 메모리에서 `mach_vm_allocate`, `mach_vm_protect`, `mach_vm_inherit`, `mach_vm_remap`, `mach_vm_region`, `mach_vm_deallocate` 상태 전이를 탐색합니다. 입력 하나는 최대 24단계, 매핑 슬롯 8개, 활성 매핑 전체 256페이지로 제한합니다. 매 실행 전에 직전 입력을 디스크에 저장합니다. 퍼징할 때마다 새 작업 디렉터리가 필요합니다. 저장된 `pending-machvm-<PID>.case`나 코퍼스 사례는 별도의 작업 디렉터리에서 다시 실행하세요. 저장된 동작 피드백만으로 취약점을 입증할 수 없습니다.
 
@@ -220,4 +243,4 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
 
 ## 현재 범위
 
-현재 대상은 IOKit 사용자 클라이언트의 동기 메서드 호출, 공개 IOSurface API, 일부 kqueue 이벤트 필터, 자기 프로세스에 한정된 Mach VM 호출, 제한된 AF_UNIX 소켓 쌍 작업입니다. 임의의 Mach 메시지, 그 밖의 BSD 시스템 콜, 모든 드라이버의 유효 상태 전이, 커널 내부 커버리지 계측은 포함되지 않습니다. 따라서 발견량이나 커버리지를 보장하지 않으며, 피드백 증가가 곧 보안 취약점을 뜻하지도 않습니다. 패닉을 발견하면 재현 입력과 리포트를 보존하고 원인을 따로 분석해야 합니다.
+현재 대상은 IOKit 사용자 클라이언트의 동기 메서드 호출, 공개 IOSurface API, 일부 kqueue 이벤트 필터, 자기 태스크에 한정된 Mach VM 호출과 Mach 포트 메시징, 제한된 AF_UNIX 소켓 쌍 작업입니다. 임의의 Mach 메시지나 다른 태스크의 포트, 그 밖의 BSD 시스템 콜, 모든 드라이버의 유효 상태 전이, 커널 내부 커버리지 계측은 포함되지 않습니다. 따라서 발견량이나 커버리지를 보장하지 않으며, 피드백 증가가 곧 보안 취약점을 뜻하지도 않습니다. 패닉을 발견하면 재현 입력과 리포트를 보존하고 원인을 따로 분석해야 합니다.

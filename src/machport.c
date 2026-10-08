@@ -1,0 +1,1096 @@
+#define _DARWIN_C_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <mach/mach.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Every destination is a receive right allocated in this process. */
+#define CASE_MAGIC UINT32_C(0x4f445950)
+#define CASE_VERSION 1U
+#define MAX_STEPS 24U
+#define MAX_SLOTS 8U
+#define MAX_CASES 32768U
+#define SEEN_SLOTS 262144U
+#define MAX_INLINE 96U
+#define MAX_OOL 64U
+#define RECEIVE_BYTES 512U
+#define MAX_CHECKPOINT_EVERY 1024U
+
+enum {
+    ACT_ALLOCATE, ACT_INSERT_SEND, ACT_SEND, ACT_RECEIVE,
+    ACT_SET_QLIMIT, ACT_GET_REFS, ACT_DEALLOCATE_SEND,
+    ACT_DESTROY, ACT_RECREATE, ACT_COUNT
+};
+
+enum {
+    ERR_INVALID_NAME = 1U << 0, ERR_INVALID_RIGHT = 1U << 1,
+    ERR_SEND_DEST = 1U << 2, ERR_SEND_RIGHT = 1U << 3,
+    ERR_SEND_FORMAT = 1U << 4, ERR_SEND_TIMEOUT = 1U << 5,
+    ERR_RCV_TIMEOUT = 1U << 6, ERR_RCV_LARGE = 1U << 7,
+    ERR_RESOURCE = 1U << 8, ERR_OTHER = 1U << 9
+};
+
+enum {
+    LIFE_DEALLOCATED_SEND = 1U << 0,
+    LIFE_DESTROYED = 1U << 1,
+    LIFE_RECREATED = 1U << 2,
+    LIFE_SKIPPED_OCCUPIED = 1U << 3,
+    LIFE_SKIPPED_EMPTY = 1U << 4,
+    LIFE_REFS_ZERO = 1U << 5
+};
+
+typedef struct {
+    uint8_t action, target, other, option;
+    uint32_t value;
+} step_t;
+
+typedef struct {
+    uint32_t allocated, inserted, sent, received, qlimit;
+    uint32_t refs, lifecycle, errors, errors_by_action, message_traits;
+} result_t;
+
+typedef struct {
+    uint32_t magic, version, step_count, reserved;
+    uint64_t feedback;
+    step_t steps[MAX_STEPS];
+    result_t result;
+} machport_case_t;
+
+_Static_assert(sizeof(step_t) == 8, "step format changed");
+_Static_assert(offsetof(machport_case_t, result) == 216, "result offset changed");
+_Static_assert(sizeof(machport_case_t) == 256, "case format changed");
+
+typedef struct {
+    char workdir[PATH_MAX];
+    char seed_corpus[PATH_MAX];
+    uint64_t duration, iterations, seed;
+    uint32_t checkpoint_every;
+} config_t;
+
+typedef struct {
+    mach_port_t name;
+    uint8_t send_refs;
+    bool live;
+} port_slot_t;
+
+typedef struct {
+    mach_port_t task;
+    port_slot_t slots[MAX_SLOTS];
+} port_state_t;
+
+typedef struct {
+    mach_msg_header_t header;
+    uint8_t bytes[MAX_INLINE];
+} inline_message_t;
+
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_ool_descriptor_t ool;
+    uint8_t bytes[MAX_INLINE];
+} complex_message_t;
+
+typedef union {
+    mach_msg_header_t header;
+    uint8_t bytes[RECEIVE_BYTES];
+} receive_message_t;
+
+_Static_assert(offsetof(inline_message_t, bytes) == sizeof(mach_msg_header_t),
+               "inline message has unexpected padding");
+_Static_assert(offsetof(complex_message_t, body) == sizeof(mach_msg_header_t),
+               "complex message body is not adjacent to its header");
+_Static_assert(offsetof(complex_message_t, ool) ==
+               sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t),
+               "OOL descriptor has unexpected padding");
+_Static_assert(offsetof(complex_message_t, bytes) ==
+               sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t) +
+               sizeof(mach_msg_ool_descriptor_t),
+               "complex message payload has unexpected padding");
+
+static volatile sig_atomic_t stop_requested;
+static uint64_t rng_state;
+static machport_case_t *corpus[MAX_CASES];
+static size_t corpus_count;
+static uint64_t input_seen[SEEN_SLOTS];
+static uint64_t feedback_seen[SEEN_SLOTS];
+static uint64_t feature_seen[SEEN_SLOTS];
+
+static void on_signal(int sig) { (void)sig; stop_requested = 1; }
+
+static uint64_t mix(uint64_t x) {
+    x ^= x >> 30; x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27; x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static uint64_t rand64(void) {
+    rng_state += UINT64_C(0x9e3779b97f4a7c15);
+    return mix(rng_state);
+}
+
+static uint32_t rnd(uint32_t n) { return n ? (uint32_t)(rand64() % n) : 0; }
+
+static bool seen_has(const uint64_t *table, uint64_t key) {
+    if (!key) key = 1;
+    size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
+    for (size_t i = 0; i < SEEN_SLOTS; i++) {
+        if (table[slot] == key) return true;
+        if (!table[slot]) return false;
+        slot = (slot + 1) & (SEEN_SLOTS - 1);
+    }
+    return false;
+}
+
+static bool seen_add(uint64_t *table, uint64_t key) {
+    if (!key) key = 1;
+    size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
+    for (size_t i = 0; i < SEEN_SLOTS; i++) {
+        if (table[slot] == key) return false;
+        if (!table[slot]) { table[slot] = key; return true; }
+        slot = (slot + 1) & (SEEN_SLOTS - 1);
+    }
+    return false;
+}
+
+static uint64_t input_hash(const machport_case_t *tc) {
+    uint64_t h = mix(tc->step_count);
+    for (uint32_t i = 0; i < tc->step_count; i++) {
+        const step_t *s = &tc->steps[i];
+        uint64_t packed = (uint64_t)s->action | ((uint64_t)s->target << 8) |
+            ((uint64_t)s->other << 16) | ((uint64_t)s->option << 24) |
+            ((uint64_t)s->value << 32);
+        h = mix(h ^ packed);
+    }
+    return h ? h : 1;
+}
+
+static bool same_input(const machport_case_t *a, const machport_case_t *b) {
+    return a->step_count == b->step_count &&
+        memcmp(a->steps, b->steps, a->step_count * sizeof(step_t)) == 0;
+}
+
+static uint64_t feedback_hash(const result_t *r) {
+    uint64_t h = UINT64_C(0x9ac5a52ed52b2471);
+    const uint32_t fields[] = {
+        r->allocated, r->inserted, r->sent, r->received, r->qlimit,
+        r->refs, r->lifecycle, r->errors, r->errors_by_action,
+        r->message_traits
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        h = mix(h ^ fields[i]);
+    return h ? h : 1;
+}
+
+static size_t feedback_features(const result_t *r, uint64_t out[14]) {
+    const uint64_t fields[] = {
+        r->allocated, r->inserted, r->sent, r->received, r->qlimit,
+        r->refs, r->lifecycle, r->errors, r->errors_by_action,
+        r->message_traits,
+        ((uint64_t)r->sent << 32) | r->received,
+        ((uint64_t)r->qlimit << 32) | r->errors,
+        ((uint64_t)r->lifecycle << 32) | r->refs,
+        ((uint64_t)r->message_traits << 32) | r->received
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        out[i] = mix(mix((uint64_t)i + 1) ^ fields[i]);
+    return sizeof(fields) / sizeof(fields[0]);
+}
+
+static bool has_new_feature(const result_t *r) {
+    uint64_t features[14];
+    size_t n = feedback_features(r, features);
+    for (size_t i = 0; i < n; i++)
+        if (!seen_has(feature_seen, features[i])) return true;
+    return false;
+}
+
+static void mark_features(const result_t *r) {
+    uint64_t features[14];
+    size_t n = feedback_features(r, features);
+    for (size_t i = 0; i < n; i++) seen_add(feature_seen, features[i]);
+}
+
+static bool path_join(char *out, size_t cap, const char *dir, const char *name) {
+    int n = snprintf(out, cap, "%s/%s", dir, name);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static bool make_dir(const char *path) {
+    char tmp[PATH_MAX];
+    size_t len = strlen(path);
+    if (!len || len >= sizeof(tmp)) return false;
+    memcpy(tmp, path, len + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (mkdir(tmp, 0700) && errno != EEXIST) return false;
+        *p = '/';
+    }
+    if (mkdir(tmp, 0700) && errno != EEXIST) return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool prepare_workdir(const config_t *cfg) {
+    char path[PATH_MAX];
+    return make_dir(cfg->workdir) &&
+        path_join(path, sizeof(path), cfg->workdir, "corpus") && make_dir(path);
+}
+
+static bool valid_case(const machport_case_t *tc) {
+    if (tc->magic != CASE_MAGIC || tc->version != CASE_VERSION ||
+        tc->reserved != 0 || !tc->step_count || tc->step_count > MAX_STEPS)
+        return false;
+    for (uint32_t i = 0; i < tc->step_count; i++)
+        if (tc->steps[i].action >= ACT_COUNT) return false;
+    for (uint32_t i = tc->step_count; i < MAX_STEPS; i++) {
+        static const step_t zero = {0};
+        if (memcmp(&tc->steps[i], &zero, sizeof(zero))) return false;
+    }
+    return true;
+}
+
+static bool read_case(const char *path, machport_case_t *tc) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    bool ok = fread(tc, 1, sizeof(*tc), f) == sizeof(*tc) && fgetc(f) == EOF;
+    if (fclose(f)) ok = false;
+    return ok && valid_case(tc);
+}
+
+static bool write_all(int fd, const void *data, size_t len) {
+    const uint8_t *p = data;
+    while (len) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n; len -= (size_t)n;
+    }
+    return true;
+}
+
+static int create_pending(const config_t *cfg, char *path, size_t cap) {
+    char name[80];
+    int n = snprintf(name, sizeof(name), "pending-machport-%ld.case", (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof(name) ||
+        !path_join(path, cap, cfg->workdir, name)) return -1;
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return -1;
+    int dirfd = open(cfg->workdir, O_RDONLY);
+    bool ok = dirfd >= 0 && fsync(dirfd) == 0;
+    if (dirfd >= 0 && close(dirfd)) ok = false;
+    if (!ok) { close(fd); unlink(path); return -1; }
+    return fd;
+}
+
+static bool write_pending(int fd, const machport_case_t *tc, bool sync) {
+    const uint8_t *p = (const uint8_t *)tc;
+    size_t left = sizeof(*tc);
+    off_t off = 0;
+    while (left) {
+        ssize_t n = pwrite(fd, p, left, off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n; left -= (size_t)n; off += n;
+    }
+    return !sync || fsync(fd) == 0;
+}
+
+static bool write_run_marker(const config_t *cfg, const char *name, int status) {
+    char path[PATH_MAX];
+    if (!path_join(path, sizeof(path), cfg->workdir, name)) return false;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return false;
+    int n = !strcmp(name, "run-start") ?
+        dprintf(fd, "class=MachPortUserAPI\nname=machport\ntype=0\n"
+                "started=%lld\nseed=%" PRIu64 "\ncheckpoint_every=%u\n",
+                (long long)time(NULL), cfg->seed, cfg->checkpoint_every) :
+        dprintf(fd, "ended=%lld\nstatus=%d\n", (long long)time(NULL), status);
+    bool ok = n > 0 && fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    if (ok) {
+        int dirfd = open(cfg->workdir, O_RDONLY);
+        if (dirfd < 0) ok = false;
+        else { ok = fsync(dirfd) == 0; if (close(dirfd)) ok = false; }
+    }
+    if (!ok) unlink(path);
+    return ok;
+}
+
+typedef enum { SAVE_ERROR = -1, SAVE_EXISTS = 0, SAVE_NEW = 1 } save_status_t;
+
+static save_status_t save_case(const config_t *cfg, const machport_case_t *tc) {
+    char dir[PATH_MAX], path[PATH_MAX], temporary[PATH_MAX], name[64];
+    if (!path_join(dir, sizeof(dir), cfg->workdir, "corpus")) return SAVE_ERROR;
+    int n = snprintf(name, sizeof(name), "%016" PRIx64 ".case", input_hash(tc));
+    if (n < 0 || (size_t)n >= sizeof(name) ||
+        !path_join(path, sizeof(path), dir, name) ||
+        !path_join(temporary, sizeof(temporary), dir, ".machport-XXXXXX"))
+        return SAVE_ERROR;
+    int fd = mkstemp(temporary);
+    if (fd < 0) return SAVE_ERROR;
+    bool ok = write_all(fd, tc, sizeof(*tc)) && fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    if (!ok) { unlink(temporary); return SAVE_ERROR; }
+    if (link(temporary, path) == 0) {
+        if (unlink(temporary)) return SAVE_ERROR;
+        int dirfd = open(dir, O_RDONLY);
+        if (dirfd < 0) return SAVE_ERROR;
+        ok = fsync(dirfd) == 0;
+        if (close(dirfd)) ok = false;
+        return ok ? SAVE_NEW : SAVE_ERROR;
+    }
+    int link_error = errno;
+    unlink(temporary);
+    if (link_error != EEXIST) return SAVE_ERROR;
+    struct stat st;
+    machport_case_t old;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+        read_case(path, &old) && same_input(&old, tc) &&
+        old.feedback == tc->feedback &&
+        memcmp(&old.result, &tc->result, sizeof(tc->result)) == 0 ?
+        SAVE_EXISTS : SAVE_ERROR;
+}
+
+static bool append_case(const machport_case_t *tc) {
+    if (corpus_count >= MAX_CASES) return false;
+    machport_case_t *copy = malloc(sizeof(*copy));
+    if (!copy) return false;
+    *copy = *tc;
+    corpus[corpus_count++] = copy;
+    return true;
+}
+
+static int compare_dirent_names(const void *left, const void *right) {
+    const struct dirent *a = *(const struct dirent *const *)left;
+    const struct dirent *b = *(const struct dirent *const *)right;
+    return strcmp(a->d_name, b->d_name);
+}
+
+static void load_corpus_directory(const char *directory) {
+    struct dirent **entries = NULL;
+    int count = scandir(directory, &entries, NULL, NULL);
+    if (count < 0) return;
+    if (count > 1)
+        qsort(entries, (size_t)count, sizeof(*entries), compare_dirent_names);
+    for (int i = 0; i < count && corpus_count < MAX_CASES; i++) {
+        const char *name = entries[i]->d_name;
+        size_t len = strlen(name);
+        if (len != 21 || strcmp(name + 16, ".case")) continue;
+        char path[PATH_MAX];
+        if (!path_join(path, sizeof(path), directory, name)) continue;
+        struct stat st;
+        if (lstat(path, &st) || !S_ISREG(st.st_mode)) continue;
+        machport_case_t tc;
+        if (!read_case(path, &tc) || tc.feedback != feedback_hash(&tc.result))
+            continue;
+        char expected[64];
+        snprintf(expected, sizeof(expected), "%016" PRIx64 ".case", input_hash(&tc));
+        if (strcmp(name, expected)) continue;
+        uint64_t ih = input_hash(&tc);
+        if (seen_has(input_seen, ih)) continue;
+        if (seen_has(feedback_seen, tc.feedback) ||
+            !has_new_feature(&tc.result)) {
+            seen_add(input_seen, ih);
+            seen_add(feedback_seen, tc.feedback);
+            continue;
+        }
+        if (!append_case(&tc)) break;
+        seen_add(input_seen, ih);
+        seen_add(feedback_seen, tc.feedback);
+        mark_features(&tc.result);
+    }
+    for (int i = 0; i < count; i++) free(entries[i]);
+    free(entries);
+}
+
+static void load_corpus(const config_t *cfg) {
+    if (cfg->seed_corpus[0]) load_corpus_directory(cfg->seed_corpus);
+    char dir[PATH_MAX];
+    if (path_join(dir, sizeof(dir), cfg->workdir, "corpus"))
+        load_corpus_directory(dir);
+}
+
+static void release_corpus(void) {
+    for (size_t i = 0; i < corpus_count; i++) free(corpus[i]);
+    corpus_count = 0;
+}
+
+static uint32_t error_bit(kern_return_t kr) {
+    switch (kr) {
+    case KERN_INVALID_NAME: return ERR_INVALID_NAME;
+    case KERN_INVALID_RIGHT: return ERR_INVALID_RIGHT;
+    case MACH_SEND_INVALID_DEST: return ERR_SEND_DEST;
+    case MACH_SEND_INVALID_RIGHT: return ERR_SEND_RIGHT;
+    case MACH_SEND_INVALID_DATA: case MACH_SEND_MSG_TOO_SMALL:
+    case MACH_SEND_INVALID_MEMORY: case MACH_SEND_INVALID_TYPE:
+    case MACH_SEND_INVALID_HEADER: case MACH_SEND_TOO_LARGE:
+        return ERR_SEND_FORMAT;
+    case MACH_SEND_TIMED_OUT: return ERR_SEND_TIMEOUT;
+    case MACH_RCV_TIMED_OUT: return ERR_RCV_TIMEOUT;
+    case MACH_RCV_TOO_LARGE: return ERR_RCV_LARGE;
+    case KERN_RESOURCE_SHORTAGE: case KERN_NO_SPACE:
+    case MACH_SEND_NO_BUFFER: return ERR_RESOURCE;
+    default: return ERR_OTHER;
+    }
+}
+
+static void record_error(result_t *r, unsigned action, kern_return_t kr) {
+    uint32_t bit = error_bit(kr);
+    r->errors |= bit;
+    unsigned category = bit == ERR_INVALID_NAME || bit == ERR_INVALID_RIGHT ||
+        bit == ERR_SEND_DEST || bit == ERR_SEND_RIGHT ? 0 :
+        bit == ERR_SEND_TIMEOUT || bit == ERR_RCV_TIMEOUT ||
+        bit == ERR_RCV_LARGE ? 1 : 2;
+    r->errors_by_action |= 1U << (action * 3 + category);
+}
+
+static void allocate_slot(port_state_t *state, result_t *r, unsigned index,
+                          unsigned action) {
+    port_slot_t *slot = &state->slots[index];
+    if (slot->live) {
+        r->lifecycle |= LIFE_SKIPPED_OCCUPIED;
+        return;
+    }
+    mach_port_t name = MACH_PORT_NULL;
+    kern_return_t kr = mach_port_allocate(state->task,
+                                           MACH_PORT_RIGHT_RECEIVE, &name);
+    if (kr != KERN_SUCCESS) { record_error(r, action, kr); return; }
+    *slot = (port_slot_t){.name=name, .live=true};
+    r->allocated |= 1U << index;
+}
+
+static void insert_send(port_state_t *state, result_t *r, unsigned index,
+                        unsigned action) {
+    port_slot_t *slot = &state->slots[index];
+    if (!slot->live) { r->lifecycle |= LIFE_SKIPPED_EMPTY; return; }
+    if (slot->send_refs >= 4) {
+        r->lifecycle |= LIFE_SKIPPED_OCCUPIED; return;
+    }
+    kern_return_t kr = mach_port_insert_right(state->task, slot->name,
+        slot->name, MACH_MSG_TYPE_MAKE_SEND);
+    if (kr != KERN_SUCCESS) { record_error(r, action, kr); return; }
+    slot->send_refs++;
+    r->inserted |= 1U << index;
+}
+
+static bool prepare_resources(port_state_t *state, result_t *r) {
+    state->task = mach_task_self();
+    port_slot_t *slot = &state->slots[0];
+    kern_return_t kr = mach_port_allocate(state->task,
+                                          MACH_PORT_RIGHT_RECEIVE,
+                                          &slot->name);
+    if (kr != KERN_SUCCESS) { record_error(r, ACT_ALLOCATE, kr); return false; }
+    slot->live = true;
+    r->allocated |= 1U;
+    kr = mach_port_insert_right(state->task, slot->name, slot->name,
+                                MACH_MSG_TYPE_MAKE_SEND);
+    if (kr != KERN_SUCCESS) {
+        record_error(r, ACT_INSERT_SEND, kr);
+        mach_port_destroy(state->task, slot->name);
+        slot->name = MACH_PORT_NULL; slot->live = false;
+        return false;
+    }
+    slot->send_refs = 1;
+    r->inserted |= 1U;
+    return true;
+}
+
+static bool release_resources(port_state_t *state, result_t *r) {
+    bool ok = true;
+    for (unsigned i = 0; i < MAX_SLOTS; i++) {
+        port_slot_t *slot = &state->slots[i];
+        if (!slot->live) continue;
+        /* Destroying the receive right also releases queued OOL data and
+           every send reference still held under this name. */
+        kern_return_t kr = mach_port_destroy(state->task, slot->name);
+        if (kr != KERN_SUCCESS) {
+            record_error(r, ACT_DESTROY, kr);
+            ok = false;
+        }
+        *slot = (port_slot_t){0};
+    }
+    return ok;
+}
+
+static mach_msg_size_t inline_length(const step_t *s) {
+    unsigned requested = s->other % (MAX_INLINE + 1U);
+    return (mach_msg_size_t)((requested + 3U) & ~3U);
+}
+
+static void fill_payload(uint8_t *out, size_t len, uint32_t seed) {
+    for (size_t i = 0; i < len; i++)
+        out[i] = (uint8_t)(seed + i * 29U + (i >> 2));
+}
+
+static void do_send(port_state_t *state, const step_t *s, result_t *r) {
+    unsigned index = s->target % MAX_SLOTS;
+    port_slot_t *slot = &state->slots[index];
+    mach_port_t dest = slot->live ? slot->name : MACH_PORT_NULL;
+    mach_msg_type_name_t disposition = (s->option & 2U) ?
+        MACH_MSG_TYPE_MAKE_SEND : MACH_MSG_TYPE_COPY_SEND;
+    mach_msg_size_t inline_size = inline_length(s);
+    bool complex = (s->option & 1U) != 0;
+    mach_msg_return_t kr;
+    if (complex) {
+        uint8_t ool[MAX_OOL] = {0};
+        mach_msg_size_t ool_size = 1U + (s->value >> 8) % MAX_OOL;
+        fill_payload(ool, ool_size, s->value ^ UINT32_C(0x52b6e11d));
+        complex_message_t msg = {0};
+        msg.header.msgh_bits = MACH_MSGH_BITS(disposition, 0) |
+                                MACH_MSGH_BITS_COMPLEX;
+        msg.header.msgh_size = (mach_msg_size_t)
+            (offsetof(complex_message_t, bytes) + inline_size);
+        msg.header.msgh_remote_port = dest;
+        msg.header.msgh_local_port = MACH_PORT_NULL;
+        msg.header.msgh_voucher_port = MACH_PORT_NULL;
+        msg.header.msgh_id = (mach_msg_id_t)(s->value & 0x7fffU);
+        msg.body.msgh_descriptor_count = 1;
+        msg.ool.address = ool;
+        msg.ool.size = ool_size;
+        msg.ool.deallocate = FALSE;
+        msg.ool.copy = MACH_MSG_PHYSICAL_COPY;
+        msg.ool.type = MACH_MSG_OOL_DESCRIPTOR;
+        fill_payload(msg.bytes, inline_size, s->value);
+        kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                      msg.header.msgh_size, 0, MACH_PORT_NULL, 0,
+                      MACH_PORT_NULL);
+    } else {
+        inline_message_t msg = {0};
+        msg.header.msgh_bits = MACH_MSGH_BITS(disposition, 0);
+        msg.header.msgh_size = (mach_msg_size_t)
+            (offsetof(inline_message_t, bytes) + inline_size);
+        msg.header.msgh_remote_port = dest;
+        msg.header.msgh_local_port = MACH_PORT_NULL;
+        msg.header.msgh_voucher_port = MACH_PORT_NULL;
+        msg.header.msgh_id = (mach_msg_id_t)(s->value & 0x7fffU);
+        fill_payload(msg.bytes, inline_size, s->value);
+        kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                      msg.header.msgh_size, 0, MACH_PORT_NULL, 0,
+                      MACH_PORT_NULL);
+    }
+    if (kr != MACH_MSG_SUCCESS) { record_error(r, ACT_SEND, kr); return; }
+    r->sent |= 1U << index;
+    r->sent |= 1U << (8 + (complex ? 1 : 0) +
+                      ((s->option & 2U) ? 2 : 0));
+    r->message_traits |= 1U << (complex ? 1 : 0);
+    r->message_traits |= 1U << ((s->option & 2U) ? 2 : 3);
+    r->message_traits |= 1U << (4 + (inline_size == 0 ? 0 :
+        inline_size <= 16 ? 1 : inline_size <= 64 ? 2 : 3));
+}
+
+static void do_receive(port_state_t *state, const step_t *s, result_t *r) {
+    static const mach_msg_size_t capacities[] = {48, 80, 160, RECEIVE_BYTES};
+    unsigned index = s->target % MAX_SLOTS;
+    unsigned cap_index = s->other % 4U;
+    mach_port_t name = state->slots[index].live ?
+        state->slots[index].name : MACH_PORT_NULL;
+    receive_message_t msg = {0};
+    mach_msg_option_t options = MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_LARGE;
+    if (s->option & 1U)
+        options |= MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT);
+    mach_msg_return_t kr = mach_msg(&msg.header, options, 0,
+        capacities[cap_index], name, 0, MACH_PORT_NULL);
+    if (kr != MACH_MSG_SUCCESS) { record_error(r, ACT_RECEIVE, kr); return; }
+    if (msg.header.msgh_size > capacities[cap_index] ||
+        msg.header.msgh_size > sizeof(msg.bytes)) {
+        record_error(r, ACT_RECEIVE, KERN_FAILURE);
+        mach_msg_destroy(&msg.header);
+        return;
+    }
+    r->received |= 1U << index;
+    r->received |= 1U << (8 + cap_index);
+    bool complex = MACH_MSGH_BITS_IS_COMPLEX(msg.header.msgh_bits);
+    r->message_traits |= 1U << (complex ? 9 : 8);
+    if (complex && msg.header.msgh_size >= sizeof(mach_msg_header_t) +
+        sizeof(mach_msg_body_t) + sizeof(mach_msg_ool_descriptor_t)) {
+        mach_msg_body_t body;
+        mach_msg_ool_descriptor_t desc;
+        memcpy(&body, msg.bytes + sizeof(mach_msg_header_t), sizeof(body));
+        memcpy(&desc, msg.bytes + sizeof(mach_msg_header_t) + sizeof(body),
+               sizeof(desc));
+        if (body.msgh_descriptor_count == 1 &&
+            desc.type == MACH_MSG_OOL_DESCRIPTOR && desc.size <= MAX_OOL)
+            r->message_traits |= 1U << 10;
+    }
+    /* This releases any OOL mapping delivered by the kernel. */
+    mach_msg_destroy(&msg.header);
+}
+
+static void do_set_qlimit(port_state_t *state, const step_t *s, result_t *r) {
+    unsigned index = s->target % MAX_SLOTS;
+    port_slot_t *slot = &state->slots[index];
+    if (!slot->live) { r->lifecycle |= LIFE_SKIPPED_EMPTY; return; }
+    unsigned limit = 1U + s->other % 8U;
+    mach_port_limits_t info = {.mpl_qlimit=(mach_port_msgcount_t)limit};
+    kern_return_t kr = mach_port_set_attributes(state->task, slot->name,
+        MACH_PORT_LIMITS_INFO, (mach_port_info_t)&info,
+        MACH_PORT_LIMITS_INFO_COUNT);
+    if (kr != KERN_SUCCESS) { record_error(r, ACT_SET_QLIMIT, kr); return; }
+    r->qlimit |= 1U << (limit - 1);
+    r->qlimit |= 1U << (8 + index);
+}
+
+static void do_get_refs(port_state_t *state, const step_t *s, result_t *r) {
+    unsigned index = s->target % MAX_SLOTS;
+    port_slot_t *slot = &state->slots[index];
+    if (!slot->live) { r->lifecycle |= LIFE_SKIPPED_EMPTY; return; }
+    bool send = (s->option & 1U) != 0;
+    mach_port_urefs_t refs = 0;
+    kern_return_t kr = mach_port_get_refs(state->task, slot->name,
+        send ? MACH_PORT_RIGHT_SEND : MACH_PORT_RIGHT_RECEIVE, &refs);
+    if (kr != KERN_SUCCESS) { record_error(r, ACT_GET_REFS, kr); return; }
+    unsigned bucket = refs > 7 ? 7 : (unsigned)refs;
+    r->refs |= 1U << (bucket + (send ? 8 : 0));
+    if (!refs) r->lifecycle |= LIFE_REFS_ZERO;
+}
+
+static void do_deallocate_send(port_state_t *state, const step_t *s,
+                               result_t *r) {
+    unsigned index = s->target % MAX_SLOTS;
+    port_slot_t *slot = &state->slots[index];
+    if (!slot->live || !slot->send_refs) {
+        r->lifecycle |= LIFE_SKIPPED_EMPTY; return;
+    }
+    kern_return_t kr = mach_port_deallocate(state->task, slot->name);
+    if (kr != KERN_SUCCESS) {
+        record_error(r, ACT_DEALLOCATE_SEND, kr); return;
+    }
+    slot->send_refs--;
+    r->lifecycle |= LIFE_DEALLOCATED_SEND;
+}
+
+static void do_destroy(port_state_t *state, const step_t *s, result_t *r,
+                       unsigned action) {
+    unsigned index = s->target % MAX_SLOTS;
+    port_slot_t *slot = &state->slots[index];
+    if (!slot->live) { r->lifecycle |= LIFE_SKIPPED_EMPTY; return; }
+    kern_return_t kr = mach_port_destroy(state->task, slot->name);
+    if (kr != KERN_SUCCESS) { record_error(r, action, kr); return; }
+    *slot = (port_slot_t){0};
+    r->lifecycle |= LIFE_DESTROYED;
+}
+
+static bool execute_case(machport_case_t *tc) {
+    if (!valid_case(tc)) return false;
+    port_state_t state = {0};
+    result_t result = {0};
+    if (!prepare_resources(&state, &result)) return false;
+    for (uint32_t i = 0; i < tc->step_count; i++) {
+        const step_t *s = &tc->steps[i];
+        unsigned index = s->target % MAX_SLOTS;
+        switch (s->action) {
+        case ACT_ALLOCATE:
+            allocate_slot(&state, &result, index, ACT_ALLOCATE); break;
+        case ACT_INSERT_SEND:
+            insert_send(&state, &result, index, ACT_INSERT_SEND); break;
+        case ACT_SEND: do_send(&state, s, &result); break;
+        case ACT_RECEIVE: do_receive(&state, s, &result); break;
+        case ACT_SET_QLIMIT: do_set_qlimit(&state, s, &result); break;
+        case ACT_GET_REFS: do_get_refs(&state, s, &result); break;
+        case ACT_DEALLOCATE_SEND: do_deallocate_send(&state, s, &result); break;
+        case ACT_DESTROY: do_destroy(&state, s, &result, ACT_DESTROY); break;
+        case ACT_RECREATE:
+            if (state.slots[index].live) {
+                do_destroy(&state, s, &result, ACT_RECREATE);
+                if (state.slots[index].live) break;
+            }
+            allocate_slot(&state, &result, index, ACT_RECREATE);
+            if (state.slots[index].live) {
+                result.lifecycle |= LIFE_RECREATED;
+                if (s->option & 1U)
+                    insert_send(&state, &result, index, ACT_RECREATE);
+            }
+            break;
+        default: break;
+        }
+    }
+    bool cleaned = release_resources(&state, &result);
+    tc->result = result;
+    tc->feedback = feedback_hash(&result);
+    return cleaned;
+}
+
+static void add_step(machport_case_t *tc, unsigned action, unsigned target,
+                     unsigned other, unsigned option, uint32_t value) {
+    if (tc->step_count >= MAX_STEPS) return;
+    tc->steps[tc->step_count++] = (step_t){(uint8_t)action, (uint8_t)target,
+        (uint8_t)other, (uint8_t)option, value};
+}
+
+static step_t random_step(void) {
+    static const uint8_t weighted[] = {
+        ACT_ALLOCATE, ACT_INSERT_SEND,
+        ACT_SEND, ACT_SEND, ACT_SEND, ACT_SEND,
+        ACT_RECEIVE, ACT_RECEIVE, ACT_RECEIVE, ACT_RECEIVE,
+        ACT_SET_QLIMIT, ACT_GET_REFS, ACT_DEALLOCATE_SEND,
+        ACT_DESTROY, ACT_RECREATE
+    };
+    step_t s = {
+        .action=weighted[rnd(sizeof(weighted))],
+        .target=(uint8_t)(rnd(10) < 7 ? 0 : rnd(MAX_SLOTS)),
+        .other=(uint8_t)rnd(MAX_INLINE + 1U),
+        .option=(uint8_t)rnd(4),
+        .value=(uint32_t)rand64()
+    };
+    if (s.action == ACT_RECEIVE) s.other = (uint8_t)rnd(4);
+    if (s.action == ACT_SET_QLIMIT) s.other = (uint8_t)rnd(8);
+    return s;
+}
+
+static void fresh_case(machport_case_t *tc) {
+    memset(tc, 0, sizeof(*tc));
+    tc->magic = CASE_MAGIC; tc->version = CASE_VERSION;
+    switch (rnd(6)) {
+    case 0:
+        add_step(tc, ACT_SEND, 0, 16, 0, (uint32_t)rand64());
+        add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
+        add_step(tc, ACT_GET_REFS, 0, 0, 1, 0);
+        break;
+    case 1:
+        add_step(tc, ACT_ALLOCATE, 1, 0, 0, 0);
+        add_step(tc, ACT_INSERT_SEND, 1, 0, 0, 0);
+        add_step(tc, ACT_SEND, 1, 32, 0, (uint32_t)rand64());
+        add_step(tc, ACT_RECEIVE, 1, 3, 1, 0);
+        add_step(tc, ACT_DESTROY, 1, 0, 0, 0);
+        break;
+    case 2:
+        add_step(tc, ACT_SEND, 0, 16, 1, (uint32_t)rand64());
+        add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
+        break;
+    case 3:
+        add_step(tc, ACT_SET_QLIMIT, 0, 0, 0, 0);
+        add_step(tc, ACT_SEND, 0, 12, 0, (uint32_t)rand64());
+        add_step(tc, ACT_SEND, 0, 40, 1, (uint32_t)rand64());
+        add_step(tc, ACT_RECEIVE, 0, 1, 0, 0);
+        add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
+        break;
+    case 4:
+        add_step(tc, ACT_DEALLOCATE_SEND, 0, 0, 0, 0);
+        add_step(tc, ACT_SEND, 0, 20, 0, (uint32_t)rand64());
+        add_step(tc, ACT_SEND, 0, 20, 2, (uint32_t)rand64());
+        add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
+        add_step(tc, ACT_INSERT_SEND, 0, 0, 0, 0);
+        break;
+    default:
+        add_step(tc, ACT_DESTROY, 0, 0, 0, 0);
+        add_step(tc, ACT_RECREATE, 0, 0, 1, 0);
+        add_step(tc, ACT_SEND, 0, 8, 0, (uint32_t)rand64());
+        add_step(tc, ACT_RECEIVE, 0, 3, 0, 0);
+        break;
+    }
+    unsigned extra = rnd(9);
+    for (unsigned i = 0; i < extra; i++) {
+        step_t s = random_step();
+        add_step(tc, s.action, s.target, s.other, s.option, s.value);
+    }
+}
+
+static void mutate_case(machport_case_t *tc) {
+    unsigned changes = 1 + rnd(4);
+    while (changes--) {
+        unsigned edit = rnd(7);
+        unsigned index = rnd(tc->step_count);
+        if (edit == 0 && tc->step_count < MAX_STEPS) {
+            index = rnd(tc->step_count + 1U);
+            memmove(&tc->steps[index + 1], &tc->steps[index],
+                    (tc->step_count - index) * sizeof(step_t));
+            tc->steps[index] = random_step();
+            tc->step_count++;
+        } else if (edit == 1 && tc->step_count > 1) {
+            memmove(&tc->steps[index], &tc->steps[index + 1],
+                    (tc->step_count - index - 1) * sizeof(step_t));
+            tc->step_count--;
+            memset(&tc->steps[tc->step_count], 0, sizeof(step_t));
+        } else if (edit == 2) tc->steps[index] = random_step();
+        else if (edit == 3) tc->steps[index].action = (uint8_t)rnd(ACT_COUNT);
+        else if (edit == 4) tc->steps[index].target = (uint8_t)rnd(MAX_SLOTS);
+        else if (edit == 5) {
+            tc->steps[index].other ^= (uint8_t)(1U << rnd(7));
+            tc->steps[index].option ^= (uint8_t)(1U << rnd(3));
+        } else tc->steps[index].value ^= (uint32_t)rand64();
+    }
+    tc->reserved = 0;
+    tc->feedback = 0;
+    memset(&tc->result, 0, sizeof(tc->result));
+}
+
+static void generate_case(machport_case_t *tc) {
+    if (corpus_count && rnd(10) < 7) {
+        *tc = *corpus[rnd((uint32_t)corpus_count)];
+        mutate_case(tc);
+    } else fresh_case(tc);
+}
+
+static uint64_t elapsed_ms(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t ns = (int64_t)(now.tv_sec - start->tv_sec) *
+        INT64_C(1000000000) + (int64_t)now.tv_nsec - start->tv_nsec;
+    return ns > 0 ? (uint64_t)(ns / INT64_C(1000000)) : 0;
+}
+
+static bool parse_u64(const char *text, uint64_t *out) {
+    if (!text || !*text || *text == '-') return false;
+    errno = 0;
+    char *end;
+    unsigned long long n = strtoull(text, &end, 0);
+    if (errno || *end) return false;
+    *out = (uint64_t)n;
+    return true;
+}
+
+static void print_result(const machport_case_t *tc) {
+    const result_t *r = &tc->result;
+    printf("feedback=%016" PRIx64 " allocated=%08x inserted=%08x "
+           "sent=%08x received=%08x qlimit=%08x refs=%08x "
+           "lifecycle=%08x errors=%08x errors_by_action=%08x "
+           "message_traits=%08x\n",
+           tc->feedback, r->allocated, r->inserted, r->sent, r->received,
+           r->qlimit, r->refs, r->lifecycle, r->errors,
+           r->errors_by_action, r->message_traits);
+}
+
+static void usage(FILE *out) {
+    fprintf(out, "Usage:\n"
+        "  odyssey-machport fuzz [--duration SEC] [--iterations N] "
+        "[--workdir DIR] [--seed N] [--seed-corpus DIR] "
+        "[--checkpoint-every N]\n"
+        "  odyssey-machport replay --case FILE [--workdir DIR]\n"
+        "  odyssey-machport selftest\n\n"
+        "Defaults: duration 60 seconds, iterations unlimited, "
+        "fresh workdir runs/machport-<time>-<pid>, checkpoint every case.\n"
+        "Every input is written to pending-machport-PID.case before execution.\n");
+}
+
+static int selftest(void) {
+    char path[] = "/tmp/odyssey-machport-selftest.XXXXXX";
+    if (!mkdtemp(path)) { perror("mkdtemp"); return 1; }
+    config_t cfg = {.checkpoint_every=1};
+    snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", path);
+    bool ok = prepare_workdir(&cfg);
+    machport_case_t tc = {.magic=CASE_MAGIC, .version=CASE_VERSION}, loaded;
+    add_step(&tc, ACT_SEND, 0, 16, 0, 47);
+    add_step(&tc, ACT_RECEIVE, 0, 3, 0, 0);
+    add_step(&tc, ACT_GET_REFS, 0, 0, 1, 0);
+    char pending[PATH_MAX] = {0};
+    int pending_fd = ok ? create_pending(&cfg, pending, sizeof(pending)) : -1;
+    if (ok) ok = pending_fd >= 0 && valid_case(&tc) &&
+        write_pending(pending_fd, &tc, true);
+    if (pending_fd >= 0 && close(pending_fd)) ok = false;
+    if (ok) ok = read_case(pending, &loaded) &&
+        memcmp(&tc, &loaded, sizeof(tc)) == 0;
+    if (ok) ok = execute_case(&tc) && (tc.result.sent & 1U) &&
+        (tc.result.received & 1U) && tc.feedback == feedback_hash(&tc.result);
+    if (ok) ok = save_case(&cfg, &tc) == SAVE_NEW &&
+        save_case(&cfg, &tc) == SAVE_EXISTS;
+    if (ok) {
+        load_corpus(&cfg);
+        ok = corpus_count == 1 && seen_has(feedback_seen, tc.feedback) &&
+            seen_has(input_seen, input_hash(&tc)) &&
+            !has_new_feature(&tc.result);
+    }
+    if (ok) {
+        machport_case_t complex = {.magic=CASE_MAGIC, .version=CASE_VERSION};
+        add_step(&complex, ACT_SEND, 0, 16, 1, 59);
+        add_step(&complex, ACT_RECEIVE, 0, 3, 0, 0);
+        ok = execute_case(&complex) && (complex.result.sent & 1U) &&
+            (complex.result.received & 1U) &&
+            (complex.result.message_traits & (1U << 10));
+    }
+    print_result(&tc);
+    release_corpus();
+    char corpus_dir[PATH_MAX], case_path[PATH_MAX], name[64];
+    snprintf(name, sizeof(name), "%016" PRIx64 ".case", input_hash(&tc));
+    path_join(corpus_dir, sizeof(corpus_dir), path, "corpus");
+    path_join(case_path, sizeof(case_path), corpus_dir, name);
+    unlink(case_path); unlink(pending); rmdir(corpus_dir); rmdir(path);
+    fprintf(stderr, "machport selftest: %s\n", ok ? "ok" : "failed");
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { usage(stderr); return 2; }
+    if (!strcmp(argv[1], "selftest")) return selftest();
+    bool fuzz = !strcmp(argv[1], "fuzz");
+    if (!fuzz && strcmp(argv[1], "replay")) { usage(stderr); return 2; }
+    config_t cfg = {.checkpoint_every=1};
+    snprintf(cfg.workdir, sizeof(cfg.workdir), "runs/machport-%lld-%ld",
+             (long long)time(NULL), (long)getpid());
+    cfg.duration = fuzz ? 60 : 0;
+    cfg.seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
+    const char *case_path = NULL;
+    bool duration_set = false, iterations_set = false;
+    static const struct option options[] = {
+        {"duration", required_argument, NULL, 'd'},
+        {"iterations", required_argument, NULL, 'i'},
+        {"workdir", required_argument, NULL, 'w'},
+        {"seed", required_argument, NULL, 's'},
+        {"seed-corpus", required_argument, NULL, 'p'},
+        {"checkpoint-every", required_argument, NULL, 'k'},
+        {"case", required_argument, NULL, 'c'},
+        {"help", no_argument, NULL, 'h'},
+        {NULL, 0, NULL, 0}
+    };
+    optind = 2;
+    int opt;
+    while ((opt = getopt_long(argc, argv, "", options, NULL)) != -1) {
+        uint64_t value;
+        switch (opt) {
+        case 'd':
+            if (!fuzz || !parse_u64(optarg, &value) ||
+                value > UINT64_MAX / UINT64_C(1000)) {
+                usage(stderr); return 2;
+            }
+            cfg.duration = value; duration_set = true; break;
+        case 'i':
+            if (!fuzz || !parse_u64(optarg, &value)) { usage(stderr); return 2; }
+            cfg.iterations = value; iterations_set = true; break;
+        case 's':
+            if (!fuzz || !parse_u64(optarg, &value)) { usage(stderr); return 2; }
+            cfg.seed = value; break;
+        case 'w':
+            if (strlen(optarg) >= sizeof(cfg.workdir) - 128) {
+                fprintf(stderr, "workdir path is too long\n"); return 2;
+            }
+            snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", optarg); break;
+        case 'p':
+            if (!fuzz || strlen(optarg) >= sizeof(cfg.seed_corpus)) {
+                usage(stderr); return 2;
+            }
+            snprintf(cfg.seed_corpus, sizeof(cfg.seed_corpus), "%s", optarg);
+            break;
+        case 'k':
+            if (!fuzz || !parse_u64(optarg, &value) || !value ||
+                value > MAX_CHECKPOINT_EVERY) {
+                usage(stderr); return 2;
+            }
+            cfg.checkpoint_every = (uint32_t)value;
+            break;
+        case 'c': case_path = optarg; break;
+        case 'h': usage(stdout); return 0;
+        default: usage(stderr); return 2;
+        }
+    }
+    if (optind != argc || (fuzz && case_path) || (!fuzz && !case_path)) {
+        usage(stderr); return 2;
+    }
+    if (fuzz && iterations_set && !duration_set) cfg.duration = 0;
+    if (fuzz && !cfg.duration && !cfg.iterations) {
+        fprintf(stderr, "provide a positive duration or iteration limit\n");
+        return 2;
+    }
+    if (cfg.seed_corpus[0]) {
+        struct stat st;
+        if (lstat(cfg.seed_corpus, &st) || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "seed corpus must be a regular directory\n");
+            return 2;
+        }
+    }
+    if (!fuzz) {
+        machport_case_t tc;
+        if (!read_case(case_path, &tc)) {
+            fprintf(stderr, "invalid case: %s\n", case_path); return 1;
+        }
+        uint64_t saved_feedback = tc.feedback;
+        result_t saved_result = tc.result;
+        if (!execute_case(&tc)) {
+            fprintf(stderr, "port cleanup failed\n"); return 1;
+        }
+        bool matched = saved_feedback == tc.feedback &&
+            memcmp(&saved_result, &tc.result, sizeof(saved_result)) == 0;
+        printf("saved_feedback=%016" PRIx64 " replay_feedback=%016" PRIx64
+               " match=%s ", saved_feedback, tc.feedback,
+               matched ? "yes" : "no");
+        print_result(&tc);
+        return matched ? 0 : 3;
+    }
+    if (!prepare_workdir(&cfg)) { perror("workdir"); return 1; }
+    if (!write_run_marker(&cfg, "run-start", 0)) {
+        fprintf(stderr, "cannot create run-start; use a fresh workdir\n");
+        return 1;
+    }
+    struct sigaction sa = {0};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    rng_state = cfg.seed;
+    char pending[PATH_MAX];
+    int pending_fd = create_pending(&cfg, pending, sizeof(pending));
+    if (pending_fd < 0) {
+        perror("pending case");
+        write_run_marker(&cfg, "run-end", 1);
+        return 1;
+    }
+    load_corpus(&cfg);
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t executions = 0, discoveries = 0, skipped_non_novel = 0;
+    int status = 0;
+    while (!stop_requested && (!cfg.iterations || executions < cfg.iterations) &&
+           (!cfg.duration || elapsed_ms(&start) < cfg.duration * UINT64_C(1000))) {
+        if (corpus_count >= MAX_CASES) {
+            fprintf(stderr, "corpus limit (%u cases) reached; stopping\n", MAX_CASES);
+            status = 2; break;
+        }
+        machport_case_t tc;
+        generate_case(&tc);
+        bool sync = executions % cfg.checkpoint_every == 0;
+        if (!write_pending(pending_fd, &tc, sync)) {
+            perror("pending case"); status = 1; break;
+        }
+        if (!execute_case(&tc)) {
+            fprintf(stderr, "port cleanup failed; pending input retained\n");
+            status = 1; break;
+        }
+        executions++;
+        if (seen_has(feedback_seen, tc.feedback) ||
+            !has_new_feature(&tc.result)) {
+            skipped_non_novel++; continue;
+        }
+        uint64_t ih = input_hash(&tc);
+        if (seen_has(input_seen, ih)) { skipped_non_novel++; continue; }
+        save_status_t saved = save_case(&cfg, &tc);
+        if (saved == SAVE_ERROR) {
+            fprintf(stderr, "could not save corpus case\n"); status = 1; break;
+        }
+        seen_add(input_seen, ih);
+        seen_add(feedback_seen, tc.feedback);
+        mark_features(&tc.result);
+        if (saved == SAVE_NEW) {
+            discoveries++;
+            if (!append_case(&tc)) {
+                fprintf(stderr, "could not retain new corpus case in memory\n");
+                status = 1; break;
+            }
+        }
+    }
+    uint64_t ms = elapsed_ms(&start);
+    printf("executions=%" PRIu64 " discoveries=%" PRIu64
+           " skipped_non_novel=%" PRIu64 " corpus=%zu elapsed_ms=%" PRIu64
+           " calls_per_second=%.1f seed=%" PRIu64 " checkpoint_every=%u\n",
+           executions, discoveries, skipped_non_novel, corpus_count, ms,
+           ms ? (double)executions * 1000.0 / (double)ms : 0.0,
+           cfg.seed, cfg.checkpoint_every);
+    if (fsync(pending_fd)) status = 1;
+    if (close(pending_fd)) status = 1;
+    release_corpus();
+    if (!write_run_marker(&cfg, "run-end", status)) {
+        fprintf(stderr, "could not create run-end\n"); status = 1;
+    }
+    return status;
+}

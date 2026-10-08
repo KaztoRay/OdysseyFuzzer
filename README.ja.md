@@ -2,13 +2,13 @@
 
 [English](README.md) · [한국어](README.ko.md) · **日本語**
 
-OdysseyFuzzer は、macOS の XNU カーネルにつながる IOKit ユーザークライアント、公開 IOSurface API、kqueue イベント、Mach VM 呼び出し、AF_UNIX ソケット操作をファジングします。汎用ファザーはサービスとオープンタイプを選び、`IOConnectCallMethod` の入力を変異させます。IOSurface ファザーはサーフェスの作成に加え、ロック、プレーンへのアクセス、検索、単一・一括プロパティのシリアライズ、Mach ポートによる共有、使用回数、破棄可能状態の遷移を試します。kqueue ファザーは範囲を制限したイベント登録と発生の順序を変異させます。Mach VM ファザーは自分のタスクのメモリマッピング操作を変異させます。UNIX ソケットファザーはファイルディスクリプターの受け渡しを含むローカルのソケットペア操作を変異させます。カーネル内部のコードカバレッジではなく、戻り値と観測できる動作をブラックボックスのフィードバックとして使います。
+OdysseyFuzzer は、macOS の XNU カーネルにつながる IOKit ユーザークライアント、公開 IOSurface API、kqueue イベント、Mach VM 呼び出し、Mach ポートメッセージ、AF_UNIX ソケット操作をファジングします。汎用ファザーはサービスとオープンタイプを選び、`IOConnectCallMethod` の入力を変異させます。IOSurface ファザーはサーフェスの作成に加え、ロック、プレーンへのアクセス、検索、単一・一括プロパティのシリアライズ、Mach ポートによる共有、使用回数、破棄可能状態の遷移を試します。kqueue ファザーは範囲を制限したイベント登録と発生の順序を変異させます。Mach VM ファザーは自分のタスクのメモリマッピング操作を変異させます。実験段階の Mach ポートファザーは、自分のタスクで作成したポートのメッセージと権限を変異させます。UNIX ソケットファザーはファイルディスクリプターの受け渡しを含むローカルのソケットペア操作を変異させます。カーネル内部のコードカバレッジではなく、戻り値と観測できる動作をブラックボックスのフィードバックとして使います。
 
 [BOUNTY.md](BOUNTY.md) に Apple Security Bounty の分類と提出に必要な証拠との関係を、[RESULTS.md](RESULTS.md) に専用テスト Mac での測定結果を記載しています。公開済みの問題の回帰テストと重複処理は [known/README.ja.md](known/README.ja.md) を参照してください。
 
 ## ビルドと確認
 
-macOS と Xcode Command Line Tools が必要です。
+macOS と Xcode Command Line Tools が必要です。ビルド、検査、再実行、ファジングはローカル PC ではなく、専用テスト Mac に SSH で接続して実行してください。
 
 ```sh
 make test
@@ -91,8 +91,11 @@ python3 scripts/kqueue-corpus.py import --archive seeds/kqueue-long-2026-10-08.t
 
 AF_UNIX ソケットファザーは、範囲を制限したノンブロッキングのストリーム・データグラムのソケットペアを使います。`SCM_RIGHTS` によるファイルディスクリプターの受け渡しを含む `sendmsg`/`recvmsg`、ソケットオプション、シャットダウンとクローズ、ペアの再作成、待機時間ゼロの `poll` を組み合わせます。ケースは 256 バイト、最大 24 ステップです。ソケットのパスやネットワーク上の相手にはバインドしません。実行前に直前の入力を `pending-unixsock-<PID>.case` に保存し、観測できる新しい特徴を持つケースを保持します。ファジング実行ごとに新しい作業ディレクトリを使ってください。
 
+新しい v2 ケースが `SCM_RIGHTS` を送る場合、既定では `/dev/null` のファイルディスクリプターを渡します。`--socket-rights` を指定すると、生成したケース全体で有効なソケット端点を最大 1 つ `SCM_RIGHTS` で渡せます。この選択はケースに保存され、再実行でも適用されます。既存の v1 ケースは従来の再実行動作を維持します。専用 Mac がオフラインのため、新しい v2 モードはまだ SSH 上でビルドもテストもしていません。
+
 ```sh
 ./build/odyssey-unixsock fuzz --duration 60 --workdir runs/unixsock-first
+./build/odyssey-unixsock fuzz --duration 60 --socket-rights --workdir runs/unixsock-rights
 ./build/odyssey-unixsock replay --case PATH --workdir runs/unixsock-replay
 ```
 
@@ -104,6 +107,26 @@ python3 scripts/unixsock-corpus.py import --archive ARCHIVE.tar.gz \
 ```
 
 リモートでのビルド、セルフテスト、コーパスツールの Python テスト 8 件は通過しました。最初の 1,000 ケースの UNIX ソケットスモークテストの直後に専用 Mac が応答しなくなったため、テスト結果と関連するパニックの有無は調査中です。この試行をスモークテスト成功や脆弱性の証拠として扱わないでください。
+
+実験段階の Mach ポートファザーは、自分のタスクに割り当てた受信権と送信権を使って状態遷移を試します。権限の割り当て、挿入、解放、破棄、再作成、サイズを制限したインラインまたは領域外（OOL）メッセージの送受信、キュー上限の設定、参照数の照会を組み合わせます。ポートスロットは最大 8 個で、ケースは 256 バイト、最大 24 ステップです。送受信の待機時間はゼロで、ケースごとにポートを片付けます。他のタスクのポートは対象にしません。専用 Mac がオフラインのため、この新しいファザーもまだ SSH 上でビルドもテストもしていません。
+
+実行ごとに新しい作業ディレクトリを使ってください。ファザーは各ケースの実行前に `pending-machport-<PID>.case` を書き込み、観測できる新しい特徴を持つケースを `workdir/corpus/` に保存します。既定の `--checkpoint-every 1` は毎回そのファイルをディスクに同期します。64 や 256 など大きな値にすると処理量が増える可能性がありますが、パニックで中断された場合に最後の入力が失われることがあります。再実行時には保存済みのフィードバックと新しい結果を比較し、一致したかどうかを表示します。
+
+```sh
+./build/odyssey-machport fuzz --duration 60 --workdir runs/machport-first
+./build/odyssey-machport fuzz --duration 60 --checkpoint-every 64 \
+  --seed-corpus runs/machport-first/corpus --workdir runs/machport-next
+./build/odyssey-machport replay --case PATH --workdir runs/machport-replay
+```
+
+保存済みのスナップショットから再開するには、`scripts/machport-corpus.py` を使って新しい作業ディレクトリに取り込み、その `corpus/` を次の実行で読み取り専用の `--seed-corpus` に指定します。取り込みツールは 256 バイトのケース、ファイル名、フィードバック、ファイルの競合を検証し、`--expected-sha256` で既知のアーカイブのハッシュも確認できます。新しいスナップショットは `python3 scripts/machport-corpus.py export --corpus DIR --output ARCHIVE.tar.gz` で作成できます。Mach ポートのスナップショットはまだ提供していません。
+
+```sh
+python3 scripts/machport-corpus.py import --archive ARCHIVE.tar.gz \
+  --workdir runs/machport-seeds
+./build/odyssey-machport fuzz --duration 60 \
+  --seed-corpus runs/machport-seeds/corpus --workdir runs/machport-from-archive
+```
 
 Mach VM ファザーは、自分のタスクの匿名メモリで `mach_vm_allocate`、`mach_vm_protect`、`mach_vm_inherit`、`mach_vm_remap`、`mach_vm_region`、`mach_vm_deallocate` の状態遷移を探索します。1 件の入力は最大 24 ステップ、8 個のマッピングスロット、使用中のマッピング全体で 256 ページに制限します。毎回の実行前に直前の入力をディスクへ保存します。ファジングの実行ごとに新しい作業ディレクトリが必要です。保存された `pending-machvm-<PID>.case` やコーパスのケースは、別の作業ディレクトリで再実行してください。保存された動作フィードバックだけでは脆弱性を証明できません。
 
@@ -218,4 +241,4 @@ python3 scripts/known-regression.py run --id CVE-2024-44285 \
 
 ## 現在の対象範囲
 
-対象は IOKit ユーザークライアントの同期メソッド呼び出し、公開 IOSurface API、一部の kqueue イベントフィルター、自分のタスクに限定した Mach VM 呼び出し、範囲を制限した AF_UNIX ソケットペア操作です。任意の Mach メッセージ、その他の BSD システムコール、全ドライバーの有効な状態遷移、カーネル内部のカバレッジ計測は含みません。発見数やカバレッジは保証されず、フィードバックの増加だけでは脆弱性を示しません。パニックが発生した場合は再現入力とレポートを保存し、原因を別途分析してください。
+対象は IOKit ユーザークライアントの同期メソッド呼び出し、公開 IOSurface API、一部の kqueue イベントフィルター、自分のタスクに限定した Mach VM 呼び出しと Mach ポートメッセージ、範囲を制限した AF_UNIX ソケットペア操作です。任意の Mach メッセージや他のタスクのポート、その他の BSD システムコール、全ドライバーの有効な状態遷移、カーネル内部のカバレッジ計測は含みません。発見数やカバレッジは保証されず、フィードバックの増加だけでは脆弱性を示しません。パニックが発生した場合は再現入力とレポートを保存し、原因を別途分析してください。

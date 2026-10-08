@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Export and import validated, deterministic UNIX socket corpus snapshots.
 
-The binary layout mirrors unixsock_case_t in src/unixsock.c. Import never calls
-tarfile.extract(), never overwrites an existing case, and checks the whole
-archive and destination corpus for conflicts before writing any case.
+The binary layout mirrors unixsock_case_t in src/unixsock.c. Version 1 cases
+retain their original hash and replay semantics; new version 2 cases encode
+safe default versus bounded socket-rights mode in the reserved field. Import
+never calls tarfile.extract(), never overwrites an existing case, and checks
+the whole archive and destination corpus for conflicts before writing.
 """
 
 from __future__ import annotations
@@ -22,7 +24,8 @@ import tempfile
 
 
 MAGIC = 0x4F445955
-VERSION = 1
+LEGACY_VERSION = 1
+VERSION = 2
 CASE_SIZE = 256
 MAX_STEPS = 24
 MAX_CASES = 32768
@@ -32,6 +35,9 @@ ARCHIVE_NAME = re.compile(r"corpus/[0-9a-f]{16}\.case\Z")
 SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
 MASK64 = (1 << 64) - 1
 RESULT_OFFSET = 24 + MAX_STEPS * 8
+CASE_SOCKET_RIGHTS = 1
+VERSION_HASH_TAG = 0x51A7456D43CA2B8E
+MODE_HASH_TAG = 0x71794B757F6F3EA9
 
 
 def mix(value: int) -> int:
@@ -48,13 +54,24 @@ def input_hash(data: bytes, step_count: int) -> int:
         step = (action | target << 8 | option << 16 | length << 24 |
                 value << 32)
         key = mix(key ^ step)
+    version = struct.unpack_from("<I", data, 4)[0]
+    mode = struct.unpack_from("<I", data, 12)[0]
+    if version == VERSION:
+        key = mix(key ^ VERSION_HASH_TAG)
+        if mode & CASE_SOCKET_RIGHTS:
+            key = mix(key ^ MODE_HASH_TAG)
     return key or 1
 
 
-def feedback_hash(result: tuple[int, ...]) -> int:
+def feedback_hash(result: tuple[int, ...], mode: int = 0,
+                  version: int = VERSION) -> int:
     key = 0xE51D4BC7F924093A
     for feature in result:
         key = mix(key ^ feature)
+    if version == VERSION:
+        key = mix(key ^ VERSION_HASH_TAG)
+        if mode & CASE_SOCKET_RIGHTS:
+            key = mix(key ^ MODE_HASH_TAG)
     return key or 1
 
 
@@ -65,7 +82,9 @@ def validate_case(name: str, data: bytes) -> int:
     if len(data) != CASE_SIZE:
         raise ValueError(f"invalid case size: {name}")
     magic, version, step_count, reserved, feedback = struct.unpack_from("<4IQ", data)
-    if magic != MAGIC or version != VERSION or reserved != 0 or \
+    valid_mode = ((version == LEGACY_VERSION and reserved == 0) or
+                  (version == VERSION and reserved in (0, CASE_SOCKET_RIGHTS)))
+    if magic != MAGIC or not valid_mode or \
             not 1 <= step_count <= MAX_STEPS or feedback == 0:
         raise ValueError(f"invalid case header: {name}")
     for index in range(step_count):
@@ -80,7 +99,7 @@ def validate_case(name: str, data: bytes) -> int:
             errors & ~0xFF or transfer_classes & ~0xFF or \
             errors_by_action & ~0xFFFFFF:
         raise ValueError(f"invalid result bounds: {name}")
-    if feedback != feedback_hash(result):
+    if feedback != feedback_hash(result, reserved, version):
         raise ValueError(f"feedback does not match results: {name}")
     if int(name[:16], 16) != input_hash(data, step_count):
         raise ValueError(f"filename does not match input: {name}")

@@ -1,6 +1,6 @@
 # Apple Security Bounty에 맞춘 검증 기준
 
-이 프로젝트는 소유자가 허가한 Mac에서 로컬 IOKit, IOSurface, kqueue, 자기 프로세스의 Mach VM 인터페이스를 시험합니다. Apple의 [분류](https://security.apple.com/bounty/categories/), [제출 지침](https://security.apple.com/bounty/guidelines/), [약관](https://security.apple.com/terms-and-conditions/)에 따라 결과를 다음 단계로 구분합니다.
+이 프로젝트는 소유자가 허가한 Mac에서 로컬 IOKit, IOSurface, kqueue, AF_UNIX 소켓, 자기 프로세스의 Mach VM 및 Mach 포트 인터페이스를 시험합니다. Apple의 [분류](https://security.apple.com/bounty/categories/), [제출 지침](https://security.apple.com/bounty/guidelines/), [약관](https://security.apple.com/terms-and-conditions/)에 따라 결과를 다음 단계로 구분합니다.
 
 1. **입력 반응:** 반환 코드나 출력 크기가 달라졌습니다. 탐색용 피드백일 뿐 취약점이 아닙니다.
 2. **재현 가능한 결함:** 같은 입력으로 충돌, 커널 패닉 또는 보안 경계 위반을 반복 확인하고 로그를 보관했습니다.

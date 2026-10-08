@@ -23,14 +23,16 @@ SPEC.loader.exec_module(corpus_tool)
 
 
 def make_case(steps: list[tuple[int, int, int, int, int]],
-              result: tuple[int, ...]) -> tuple[str, bytes]:
+              result: tuple[int, ...], mode: int = 0,
+              version: int = corpus_tool.VERSION) -> tuple[str, bytes]:
     data = bytearray(corpus_tool.CASE_SIZE)
-    struct.pack_into("<4IQ", data, 0, corpus_tool.MAGIC, corpus_tool.VERSION,
-                     len(steps), 0, 0)
+    struct.pack_into("<4IQ", data, 0, corpus_tool.MAGIC, version,
+                     len(steps), mode, 0)
     for index, step in enumerate(steps):
         struct.pack_into("<4BI", data, 24 + index * 8, *step)
     struct.pack_into("<10I", data, corpus_tool.RESULT_OFFSET, *result)
-    struct.pack_into("<Q", data, 16, corpus_tool.feedback_hash(result))
+    struct.pack_into("<Q", data, 16,
+                     corpus_tool.feedback_hash(result, mode, version))
     name = f"{corpus_tool.input_hash(data, len(steps)):016x}.case"
     return name, bytes(data)
 
@@ -61,11 +63,59 @@ class UnixSocketCorpusTests(unittest.TestCase):
                          corpus_tool.feedback_hash(self.user_result))
         self.assertEqual(len(data), 256)
 
+    def test_socket_rights_mode_has_distinct_input_and_feedback_namespace(self) -> None:
+        safe_name, safe_data = make_case(self.user_steps, self.user_result)
+        mode_name, mode_data = make_case(
+            self.user_steps, self.user_result, corpus_tool.CASE_SOCKET_RIGHTS)
+        v1_name, v1_data = make_case(
+            self.user_steps, self.user_result,
+            version=corpus_tool.LEGACY_VERSION)
+        self.assertNotEqual(safe_name, mode_name)
+        self.assertNotEqual(v1_name, safe_name)
+        self.assertNotEqual(corpus_tool.validate_case(safe_name, safe_data),
+                            corpus_tool.validate_case(mode_name, mode_data))
+        self.assertNotEqual(corpus_tool.validate_case(v1_name, v1_data),
+                            corpus_tool.validate_case(safe_name, safe_data))
+        (self.source / safe_name).write_bytes(safe_data)
+        (self.source / mode_name).write_bytes(mode_data)
+        (self.source / v1_name).write_bytes(v1_data)
+        archive = self.root / "mode-split.tar.gz"
+        count, dropped, digest = corpus_tool.export_snapshot(self.source, archive)
+        self.assertEqual((count, dropped), (3, 0))
+        self.assertEqual(corpus_tool.import_snapshot(archive, self.root / "run", digest),
+                         (3, 0, digest))
+        self.assertEqual(corpus_tool.import_snapshot(archive, self.root / "run", digest),
+                         (0, 3, digest))
+        changed = bytearray(mode_data)
+        struct.pack_into("<I", changed, 12, 0)
+        with self.assertRaisesRegex(ValueError, "feedback does not match"):
+            corpus_tool.validate_case(mode_name, bytes(changed))
+
+    def test_legacy_v1_hash_and_mode_validation(self) -> None:
+        name, data = make_case(self.user_steps, self.user_result,
+                               version=corpus_tool.LEGACY_VERSION)
+        old_input = corpus_tool.mix(len(self.user_steps))
+        for action, target, option, length, value in self.user_steps:
+            packed = (action | target << 8 | option << 16 |
+                      length << 24 | value << 32)
+            old_input = corpus_tool.mix(old_input ^ packed)
+        self.assertEqual(name, f"{old_input or 1:016x}.case")
+        old_feedback = 0xE51D4BC7F924093A
+        for field in self.user_result:
+            old_feedback = corpus_tool.mix(old_feedback ^ field)
+        self.assertEqual(corpus_tool.validate_case(name, data), old_feedback or 1)
+        invalid_name, invalid_data = make_case(
+            self.user_steps, self.user_result,
+            mode=corpus_tool.CASE_SOCKET_RIGHTS,
+            version=corpus_tool.LEGACY_VERSION)
+        with self.assertRaisesRegex(ValueError, "invalid case header"):
+            corpus_tool.validate_case(invalid_name, invalid_data)
+
     def test_rejects_invalid_header_action_name_and_result_masks(self) -> None:
         name, data = make_case(self.user_steps, self.user_result)
         for offset, value, reason in ((0, 0, "invalid case header"),
-                                      (4, 2, "invalid case header"),
-                                      (12, 1, "invalid case header")):
+                                      (4, 3, "invalid case header"),
+                                      (12, 2, "invalid case header")):
             with self.subTest(offset=offset):
                 changed = bytearray(data)
                 struct.pack_into("<I", changed, offset, value)
