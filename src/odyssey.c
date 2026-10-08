@@ -27,6 +27,12 @@
 #define SEEN_SLOTS 131072
 #define CASE_MAGIC 0x4f445946U
 #define CASE_VERSION 2U
+#define CONTENT_FEEDBACK_NAMESPACE 1U
+#define CONTENT_FEEDBACK_LIMIT_SHIFT 1U
+#define DEFAULT_CONTENT_FEEDBACK_LIMIT 512U
+#define DEFAULT_CONTENT_FEEDBACK_PROBES 4096U
+#define DEFAULT_CONTENT_FEEDBACK_BYTES 1024U
+#define CONTENT_FEEDBACK_MAX_ATTEMPTS 3U
 
 typedef struct {
     uint32_t magic, version, selector, scalar_count, byte_count;
@@ -41,6 +47,9 @@ typedef struct {
     char service[128], registry_name[128], dir[1024], corpus_dir[1150], selector_file[1024];
     uint32_t open_type, selector_start, selector_max, max_bytes, max_scalars, workers;
     uint32_t checkpoint_every, type_max, success_bias;
+    uint32_t output_feedback_selector, output_feedback_bytes;
+    uint32_t output_feedback_limit, output_feedback_probes;
+    bool output_feedback_enabled;
     uint64_t duration, iterations, seed;
 } config_t;
 
@@ -49,16 +58,29 @@ typedef struct {
     testcase_t *corpus[MAX_CASES];
     uint32_t successful_indices[MAX_CASES];
     uint64_t seen[SEEN_SLOTS];
+    uint64_t content_seen[SEEN_SLOTS], content_attempted[SEEN_SLOTS];
+    uint8_t content_attempt_counts[SEEN_SLOTS], content_inflight[SEEN_SLOTS];
     size_t count, successful_count;
+    uint32_t content_count, content_checks;
+    uint64_t content_discoveries, content_save_errors;
     uint32_t active_selectors[MAX_ACTIVE_SELECTORS], active_count;
     pthread_mutex_t lock;
     volatile sig_atomic_t stop;
     uint64_t executions, discoveries, errors, success_seed_uses;
     uint64_t successes, unsupported, bad_arguments, other_returns;
+    uint64_t confirmation_calls, unstable_content;
     struct timespec started;
 } state_t;
 
 typedef struct { state_t *state; uint32_t id; uint64_t rng; } worker_t;
+
+typedef struct {
+    kern_return_t kr;
+    uint32_t scalar_count;
+    size_t byte_count;
+    uint64_t scalars[MAX_SCALARS];
+    uint8_t bytes[MAX_BYTES];
+} response_t;
 
 static uint64_t mix(uint64_t x) {
     x ^= x >> 30; x *= UINT64_C(0xbf58476d1ce4e5b9);
@@ -95,7 +117,9 @@ static void usage(FILE *out) {
         "  --duration SEC, --iterations N, --selector-max N,\n"
         "  --max-bytes N, --max-scalars N, --seed N, --selector-file PATH,\n"
         "  --checkpoint-every N (1=durable, larger=faster), --type-max N,\n"
-        "  --success-bias 0-100 (default 0; successful corpus selection chance)\n");
+        "  --success-bias 0-100 (default 0; successful corpus selection chance),\n"
+        "  --output-feedback-selector N (opt-in), --output-feedback-bytes N (default 1024),\n"
+        "  --output-feedback-limit N (default 512), --output-feedback-probes N (default 4096)\n");
 }
 
 static bool parse_u64(const char *s, uint64_t *out) {
@@ -123,8 +147,21 @@ static bool make_dir(const char *path) {
 }
 
 static bool valid_case(const testcase_t *tc) {
+    uint32_t content_limit = tc->reserved >> CONTENT_FEEDBACK_LIMIT_SHIFT;
     return tc->magic == CASE_MAGIC && tc->version == CASE_VERSION &&
-        tc->scalar_count <= MAX_SCALARS && tc->byte_count <= MAX_BYTES;
+        tc->scalar_count <= MAX_SCALARS && tc->byte_count <= MAX_BYTES &&
+        (tc->reserved == 0 ||
+         ((tc->reserved & CONTENT_FEEDBACK_NAMESPACE) != 0 &&
+          content_limit <= MAX_BYTES));
+}
+
+static bool is_content_case(const testcase_t *tc) {
+    return (tc->reserved & CONTENT_FEEDBACK_NAMESPACE) != 0;
+}
+
+static uint32_t case_content_limit(const testcase_t *tc) {
+    uint32_t limit = tc->reserved >> CONTENT_FEEDBACK_LIMIT_SHIFT;
+    return limit ? limit : DEFAULT_CONTENT_FEEDBACK_BYTES;
 }
 
 static bool write_all(int fd, const void *data, size_t len) {
@@ -159,30 +196,90 @@ static uint64_t case_hash(const testcase_t *tc) {
     return h;
 }
 
-static bool save_case(state_t *s, const testcase_t *tc) {
+/* Output and status cases have separate filename namespaces. */
+static int save_case(state_t *s, const testcase_t *tc, testcase_t *persisted) {
     char path[1280], tmp[1280];
-    uint64_t h = case_hash(tc);
-    int n = snprintf(path, sizeof(path), "%s/%016" PRIx64 ".case", s->cfg.corpus_dir, h);
-    int m = snprintf(tmp, sizeof(tmp), "%s/.%016" PRIx64 ".%d.tmp", s->cfg.corpus_dir, h, getpid());
-    if (n < 0 || m < 0 || (size_t)n >= sizeof(path) || (size_t)m >= sizeof(tmp)) return false;
-    int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (fd < 0) return false;
+    int n;
+    if (is_content_case(tc))
+        n = snprintf(path, sizeof(path), "%s/c%016" PRIx64 ".case",
+            s->cfg.corpus_dir, tc->feedback);
+    else
+        n = snprintf(path, sizeof(path), "%s/%016" PRIx64 ".case",
+            s->cfg.corpus_dir, tc->feedback);
+    int m = snprintf(tmp, sizeof(tmp), "%s/.odyssey-XXXXXX", s->cfg.corpus_dir);
+    if (n < 0 || m < 0 || (size_t)n >= sizeof(path) || (size_t)m >= sizeof(tmp)) return -1;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -1;
     bool ok = write_all(fd, tc, sizeof(*tc)) && fsync(fd) == 0;
     if (close(fd) != 0) ok = false;
-    if (ok) ok = rename(tmp, path) == 0;
-    if (!ok) unlink(tmp);
-    return ok;
+    int result = -1;
+    if (ok) {
+        if (link(tmp, path) == 0) {
+            int dir_fd = open(s->cfg.corpus_dir, O_RDONLY | O_DIRECTORY);
+            if (dir_fd >= 0) {
+                bool synced = fsync(dir_fd) == 0;
+                if (close(dir_fd) != 0) synced = false;
+                if (synced) {
+                    result = 1;
+                    if (persisted) *persisted = *tc;
+                }
+            }
+        }
+        else if (errno == EEXIST) {
+            testcase_t existing;
+            bool observed;
+            if (read_case(path, &existing, &observed) && observed &&
+                existing.feedback == tc->feedback &&
+                is_content_case(&existing) == is_content_case(tc)) {
+                result = 0;
+                if (persisted) *persisted = existing;
+            }
+        }
+    }
+    unlink(tmp);
+    return result;
 }
 
-static bool mark_seen(state_t *s, uint64_t key) {
+static bool seen_has(const uint64_t table[SEEN_SLOTS], uint64_t key) {
     if (!key) key = 1;
     size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
     for (size_t i = 0; i < SEEN_SLOTS; i++) {
-        if (s->seen[slot] == key) return false;
-        if (!s->seen[slot]) { s->seen[slot] = key; return true; }
+        if (table[slot] == key) return true;
+        if (!table[slot]) return false;
         slot = (slot + 1) & (SEEN_SLOTS - 1);
     }
     return false;
+}
+
+static bool seen_add(uint64_t table[SEEN_SLOTS], uint64_t key) {
+    if (!key) key = 1;
+    size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
+    for (size_t i = 0; i < SEEN_SLOTS; i++) {
+        if (table[slot] == key) return false;
+        if (!table[slot]) { table[slot] = key; return true; }
+        slot = (slot + 1) & (SEEN_SLOTS - 1);
+    }
+    return false;
+}
+
+static bool mark_seen(state_t *s, uint64_t key) {
+    return seen_add(s->seen, key);
+}
+
+/* The caller holds the corpus lock. Slots remain assigned so an unstable
+ * output can be retried without losing its per-key attempt limit. */
+static size_t content_attempt_slot(state_t *s, uint64_t key) {
+    if (!key) key = 1;
+    size_t slot = (size_t)mix(key) & (SEEN_SLOTS - 1);
+    for (size_t i = 0; i < SEEN_SLOTS; i++) {
+        if (s->content_attempted[slot] == key) return slot;
+        if (!s->content_attempted[slot]) {
+            s->content_attempted[slot] = key;
+            return slot;
+        }
+        slot = (slot + 1) & (SEEN_SLOTS - 1);
+    }
+    return SEEN_SLOTS;
 }
 
 static bool append_case(state_t *s, const testcase_t *tc, bool result_observed) {
@@ -198,6 +295,25 @@ static bool append_case(state_t *s, const testcase_t *tc, bool result_observed) 
     return true;
 }
 
+static bool case_filename_key(const char *name, uint64_t *key, bool *content_name) {
+    size_t length = strlen(name);
+    bool content = length == 22 && name[0] == 'c';
+    if ((!content && length != 21) || strcmp(name + length - 5, ".case")) return false;
+    const char *hex = name + (content ? 1 : 0);
+    uint64_t value = 0;
+    for (size_t i = 0; i < 16; i++) {
+        unsigned char c = (unsigned char)hex[i];
+        unsigned digit;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+        else return false;
+        value = (value << 4) | digit;
+    }
+    *key = value;
+    *content_name = content;
+    return true;
+}
+
 static void load_corpus(state_t *s) {
     char pattern[1280];
     snprintf(pattern, sizeof(pattern), "%s", s->cfg.corpus_dir);
@@ -205,14 +321,24 @@ static void load_corpus(state_t *s) {
     if (!dir) return;
     struct dirent *ent;
     while ((ent = readdir(dir)) && s->count < MAX_CASES) {
-        size_t len = strlen(ent->d_name);
-        if (len < 6 || strcmp(ent->d_name + len - 5, ".case")) continue;
+        uint64_t filename_key;
+        bool content_name;
+        if (!case_filename_key(ent->d_name, &filename_key, &content_name)) continue;
         char path[1400];
         snprintf(path, sizeof(path), "%s/%s", pattern, ent->d_name);
         testcase_t tc;
         bool result_observed;
-        if (!read_case(path, &tc, &result_observed)) continue;
-        if (append_case(s, &tc, result_observed) && tc.feedback) mark_seen(s, tc.feedback);
+        if (!read_case(path, &tc, &result_observed) || !tc.feedback) continue;
+        if (content_name != is_content_case(&tc)) continue;
+        if (content_name ? filename_key != tc.feedback :
+            (filename_key != case_hash(&tc) && filename_key != tc.feedback)) continue;
+        uint64_t *table = is_content_case(&tc) ?
+            s->content_seen : s->seen;
+        if (seen_has(table, tc.feedback)) continue;
+        if (append_case(s, &tc, result_observed)) {
+            seen_add(table, tc.feedback);
+            if (is_content_case(&tc)) s->content_count++;
+        }
     }
     closedir(dir);
 }
@@ -345,6 +471,8 @@ static const uint64_t boundaries[] = {
 
 static uint32_t choose_selector(worker_t *w) {
     state_t *s = w->state;
+    if (s->cfg.output_feedback_enabled && rnd(w, 4) == 0)
+        return s->cfg.output_feedback_selector;
     if (s->active_count && rnd(w, 10) != 0)
         return s->active_selectors[rnd(w, s->active_count)];
     return rnd(w, s->cfg.selector_max);
@@ -405,6 +533,7 @@ static void mutate(worker_t *w, testcase_t *tc) {
     tc->result_code = 0;
     tc->result_scalars = 0;
     tc->result_bytes = 0;
+    tc->reserved = 0;
     unsigned changes = 1 + rnd(w, 5);
     for (unsigned c = 0; c < changes; c++) {
         switch (rnd(w, 10)) {
@@ -455,15 +584,159 @@ static uint64_t feedback_key(const testcase_t *tc, kern_return_t kr,
     return key ? key : 1;
 }
 
-static kern_return_t execute(io_connect_t connection, const testcase_t *tc,
-                             uint32_t *out_scalar_count, size_t *out_byte_count) {
-    uint64_t out_scalars[MAX_SCALARS] = {0};
-    uint8_t out_bytes[MAX_BYTES] = {0};
-    *out_scalar_count = MAX_SCALARS;
-    *out_byte_count = MAX_BYTES;
-    return IOConnectCallMethod(connection, tc->selector, tc->scalar,
+static bool response_content_valid(const response_t *r) {
+    return r->kr == KERN_SUCCESS && r->scalar_count <= MAX_SCALARS &&
+        r->byte_count <= MAX_BYTES && (r->scalar_count || r->byte_count);
+}
+
+static uint64_t content_feedback_key(const testcase_t *tc, const response_t *r,
+                                     uint32_t byte_limit) {
+    uint64_t key = mix(UINT64_C(0x4f445946434f4e31) ^
+        feedback_key(tc, r->kr, r->scalar_count, r->byte_count));
+    for (uint32_t i = 0; i < r->scalar_count; i++)
+        key = mix(key ^ r->scalars[i] ^ ((uint64_t)i << 32));
+    size_t n = r->byte_count < byte_limit ? r->byte_count : byte_limit;
+    for (size_t i = 0; i < n; i += sizeof(uint64_t)) {
+        uint64_t word = 0;
+        size_t length = n - i < sizeof(word) ? n - i : sizeof(word);
+        memcpy(&word, r->bytes + i, length);
+        key = mix(key ^ word ^ ((uint64_t)i << 32));
+    }
+    return key ? key : 1;
+}
+
+static bool same_response(const response_t *a, const response_t *b, uint32_t byte_limit) {
+    return response_content_valid(a) && response_content_valid(b) &&
+        a->kr == b->kr && a->scalar_count == b->scalar_count &&
+        a->byte_count == b->byte_count &&
+        memcmp(a->scalars, b->scalars, a->scalar_count * sizeof(uint64_t)) == 0 &&
+        memcmp(a->bytes, b->bytes,
+               a->byte_count < byte_limit ? a->byte_count : byte_limit) == 0;
+}
+
+static void execute(io_connect_t connection, const testcase_t *tc, response_t *response) {
+    memset(response, 0, sizeof(*response));
+    response->scalar_count = MAX_SCALARS;
+    response->byte_count = MAX_BYTES;
+    response->kr = IOConnectCallMethod(connection, tc->selector, tc->scalar,
         tc->scalar_count, tc->bytes, tc->byte_count,
-        out_scalars, out_scalar_count, out_bytes, out_byte_count);
+        response->scalars, &response->scalar_count,
+        response->bytes, &response->byte_count);
+}
+
+/* Each confirmation uses a new user-client connection, including fresh outputs. */
+static bool confirm_response(state_t *s, io_service_t service, const testcase_t *tc,
+                             const response_t *initial, uint32_t byte_limit) {
+    for (unsigned i = 0; i < 2; i++) {
+        io_connect_t connection = IO_OBJECT_NULL;
+        if (IOServiceOpen(service, mach_task_self(), s->cfg.open_type, &connection) != KERN_SUCCESS)
+            return false;
+        response_t repeated;
+        execute(connection, tc, &repeated);
+        __sync_fetch_and_add(&s->confirmation_calls, 1);
+        IOServiceClose(connection);
+        if (!same_response(initial, &repeated, byte_limit)) return false;
+    }
+    return true;
+}
+
+static void record_status_feedback(worker_t *w, testcase_t *tc, const response_t *response) {
+    state_t *s = w->state;
+    tc->result_code = (int32_t)response->kr;
+    tc->result_scalars = response->scalar_count;
+    tc->result_bytes = response->byte_count > UINT32_MAX ? UINT32_MAX :
+        (uint32_t)response->byte_count;
+    tc->feedback = feedback_key(tc, response->kr,
+        response->scalar_count, response->byte_count);
+    tc->reserved = 0;
+    pthread_mutex_lock(&s->lock);
+    if (!seen_has(s->seen, tc->feedback) && s->count < MAX_CASES) {
+        testcase_t persisted;
+        int saved = save_case(s, tc, &persisted);
+        if (saved >= 0) {
+            if (append_case(s, &persisted, true)) {
+                mark_seen(s, tc->feedback);
+                if (saved == 1) s->discoveries++;
+            } else {
+                fprintf(stderr, "worker %u: could not retain status corpus case\n", w->id);
+                __sync_fetch_and_add(&s->errors, 1);
+            }
+        } else if (saved < 0) {
+            fprintf(stderr, "worker %u: could not save status corpus case\n", w->id);
+            __sync_fetch_and_add(&s->errors, 1);
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void record_content_feedback(worker_t *w, io_service_t service,
+                                    const testcase_t *input, const response_t *response) {
+    state_t *s = w->state;
+    if (!s->cfg.output_feedback_enabled ||
+        input->selector != s->cfg.output_feedback_selector ||
+        !response_content_valid(response)) return;
+    uint32_t byte_limit = s->cfg.output_feedback_bytes;
+    uint64_t key = content_feedback_key(input, response, byte_limit);
+    bool candidate = false;
+    size_t attempt_slot = SEEN_SLOTS;
+    pthread_mutex_lock(&s->lock);
+    if (s->count < MAX_CASES &&
+        s->content_discoveries < s->cfg.output_feedback_limit &&
+        s->content_checks < s->cfg.output_feedback_probes &&
+        !seen_has(s->content_seen, key)) {
+        attempt_slot = content_attempt_slot(s, key);
+        if (attempt_slot < SEEN_SLOTS &&
+            s->content_attempt_counts[attempt_slot] < CONTENT_FEEDBACK_MAX_ATTEMPTS &&
+            !s->content_inflight[attempt_slot]) {
+            s->content_attempt_counts[attempt_slot]++;
+            s->content_inflight[attempt_slot] = 1;
+            s->content_checks++;
+            candidate = true;
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+    if (!candidate) return;
+    if (!confirm_response(s, service, input, response, byte_limit)) {
+        pthread_mutex_lock(&s->lock);
+        s->unstable_content++;
+        s->content_inflight[attempt_slot] = 0;
+        pthread_mutex_unlock(&s->lock);
+        return;
+    }
+    testcase_t tc = *input;
+    tc.feedback = key;
+    tc.result_code = (int32_t)response->kr;
+    tc.result_scalars = response->scalar_count;
+    tc.result_bytes = (uint32_t)response->byte_count;
+    tc.reserved = CONTENT_FEEDBACK_NAMESPACE |
+        (byte_limit << CONTENT_FEEDBACK_LIMIT_SHIFT);
+    pthread_mutex_lock(&s->lock);
+    if (s->count < MAX_CASES &&
+        s->content_discoveries < s->cfg.output_feedback_limit &&
+        !seen_has(s->content_seen, key)) {
+        testcase_t persisted;
+        int saved = save_case(s, &tc, &persisted);
+        if (saved >= 0) {
+            if (append_case(s, &persisted, true)) {
+                seen_add(s->content_seen, key);
+                s->content_count++;
+                if (saved == 1) {
+                    s->content_discoveries++;
+                    s->discoveries++;
+                }
+            } else {
+                fprintf(stderr, "worker %u: could not retain output corpus case\n", w->id);
+                s->content_save_errors++;
+                __sync_fetch_and_add(&s->errors, 1);
+            }
+        } else {
+            fprintf(stderr, "worker %u: could not save output corpus case\n", w->id);
+            s->content_save_errors++;
+            __sync_fetch_and_add(&s->errors, 1);
+        }
+    }
+    s->content_inflight[attempt_slot] = 0;
+    pthread_mutex_unlock(&s->lock);
 }
 
 static bool checkpoint(worker_t *w, int fd, const testcase_t *tc, bool sync) {
@@ -480,16 +753,20 @@ static void *worker_main(void *arg) {
     if (!service) { fprintf(stderr, "worker %u: class not found\n", w->id); __sync_fetch_and_add(&s->errors, 1); return NULL; }
     io_connect_t connection = IO_OBJECT_NULL;
     kern_return_t kr = IOServiceOpen(service, mach_task_self(), s->cfg.open_type, &connection);
-    IOObjectRelease(service);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "worker %u: IOServiceOpen returned 0x%x\n", w->id, kr);
+        IOObjectRelease(service);
         __sync_fetch_and_add(&s->errors, 1);
         return NULL;
     }
     char path[1280];
     snprintf(path, sizeof(path), "%s/pending-%u.case", s->cfg.dir, w->id);
     int fd = open(path, O_CREAT | O_RDWR, 0600);
-    if (fd < 0) { perror(path); IOServiceClose(connection); __sync_fetch_and_add(&s->errors, 1); return NULL; }
+    if (fd < 0) {
+        perror(path);
+        IOServiceClose(connection); IOObjectRelease(service);
+        __sync_fetch_and_add(&s->errors, 1); return NULL;
+    }
     uint64_t local = 0;
     while (!s->stop) {
         if (s->cfg.duration && elapsed_ms(&s->started) >= s->cfg.duration * 1000) break;
@@ -502,31 +779,21 @@ static void *worker_main(void *arg) {
             fprintf(stderr, "worker %u: checkpoint failed\n", w->id);
             __sync_fetch_and_add(&s->errors, 1); break;
         }
-        uint32_t out_scalars;
-        size_t out_bytes;
-        kr = execute(connection, &tc, &out_scalars, &out_bytes);
+        response_t response;
+        execute(connection, &tc, &response);
+        kr = response.kr;
         if (kr == KERN_SUCCESS) __sync_fetch_and_add(&s->successes, 1);
         else if (kr == kIOReturnUnsupported) __sync_fetch_and_add(&s->unsupported, 1);
         else if (kr == kIOReturnBadArgument) __sync_fetch_and_add(&s->bad_arguments, 1);
         else __sync_fetch_and_add(&s->other_returns, 1);
-        tc.result_code = (int32_t)kr;
-        tc.result_scalars = out_scalars;
-        tc.result_bytes = (uint32_t)out_bytes;
-        uint64_t key = feedback_key(&tc, kr, out_scalars, out_bytes);
-        pthread_mutex_lock(&s->lock);
-        if (mark_seen(s, key)) {
-            tc.feedback = key;
-            if (append_case(s, &tc, true)) {
-                if (!save_case(s, &tc)) fprintf(stderr, "worker %u: could not save corpus case\n", w->id);
-                s->discoveries++;
-            }
-        }
-        pthread_mutex_unlock(&s->lock);
+        record_status_feedback(w, &tc, &response);
+        record_content_feedback(w, service, &tc, &response);
         __sync_fetch_and_add(&s->executions, 1);
         local++;
     }
     fsync(fd); close(fd);
     IOServiceClose(connection);
+    IOObjectRelease(service);
     return NULL;
 }
 
@@ -538,6 +805,10 @@ static void print_stats(state_t *s) {
     size_t successful_count = s->successful_count;
     uint64_t discoveries = s->discoveries;
     uint64_t success_seed_uses = s->success_seed_uses;
+    uint32_t content_count = s->content_count;
+    uint32_t content_checks = s->content_checks;
+    uint64_t content_discoveries = s->content_discoveries;
+    uint64_t content_save_errors = s->content_save_errors;
     pthread_mutex_unlock(&s->lock);
     fprintf(stderr, "executions=%" PRIu64 " rate=%.1f/s corpus=%zu successful_corpus=%zu new=%" PRIu64
         " success_seed_uses=%" PRIu64 " success=%" PRIu64
@@ -546,6 +817,13 @@ static void print_stats(state_t *s) {
         execs, ms ? (double)execs * 1000 / ms : 0, count, successful_count,
         discoveries, success_seed_uses, s->successes, s->unsupported,
         s->bad_arguments, s->other_returns, s->errors);
+    if (s->cfg.output_feedback_enabled)
+        fprintf(stderr, "output_selector=%u output_corpus=%u output_new=%" PRIu64
+            " output_probes=%u/%u confirmation_calls=%" PRIu64
+            " unstable_output=%" PRIu64 " output_save_errors=%" PRIu64 "\n",
+            s->cfg.output_feedback_selector, content_count, content_discoveries,
+            content_checks, s->cfg.output_feedback_probes,
+            s->confirmation_calls, s->unstable_content, content_save_errors);
 }
 
 static bool write_run_end(const char *dir, int status) {
@@ -587,8 +865,8 @@ static int fuzz(config_t cfg) {
         pthread_mutex_destroy(&s->lock); free(s); write_run_end(cfg.dir, 1); return 1;
     }
     load_corpus(s);
-    fprintf(stderr, "Loaded %zu corpus cases (%zu eligible successes); class=%s type=%u workers=%u active_selectors=%u success_bias=%u\n",
-        s->count, s->successful_count, cfg.service, cfg.open_type, cfg.workers,
+    fprintf(stderr, "Loaded %zu corpus cases (%zu eligible successes, %u output cases); class=%s type=%u workers=%u active_selectors=%u success_bias=%u\n",
+        s->count, s->successful_count, s->content_count, cfg.service, cfg.open_type, cfg.workers,
         s->active_count, cfg.success_bias);
     clock_gettime(CLOCK_MONOTONIC, &s->started);
     pthread_t *threads = calloc(cfg.workers, sizeof(*threads));
@@ -626,13 +904,21 @@ static int replay(const config_t *cfg, const char *path) {
     kern_return_t kr = IOServiceOpen(service, mach_task_self(), cfg->open_type, &connection);
     IOObjectRelease(service);
     if (kr != KERN_SUCCESS) { fprintf(stderr, "IOServiceOpen: 0x%x\n", kr); return 1; }
-    uint32_t out_scalars;
-    size_t out_bytes;
-    kr = execute(connection, &tc, &out_scalars, &out_bytes);
+    response_t response;
+    execute(connection, &tc, &response);
     IOServiceClose(connection);
     printf("selector=%u scalars=%u bytes=%u saved_return=0x%x return=0x%x output_scalars=%u output_bytes=%zu\n",
         tc.selector, tc.scalar_count, tc.byte_count, (uint32_t)tc.result_code,
-        kr, out_scalars, out_bytes);
+        response.kr, response.scalar_count, response.byte_count);
+    bool content = is_content_case(&tc);
+    uint64_t current = content ?
+        (response_content_valid(&response) ?
+         content_feedback_key(&tc, &response, case_content_limit(&tc)) : 0) :
+        feedback_key(&tc, response.kr, response.scalar_count, response.byte_count);
+    printf("feedback_kind=%s saved_feedback=%016" PRIx64
+           " current_feedback=%016" PRIx64 " feedback_match=%s\n",
+           content ? "output" : "status", tc.feedback, current,
+           tc.feedback && current == tc.feedback ? "yes" : "no");
     return 0;
 }
 
@@ -729,8 +1015,8 @@ static int selftest(void) {
     testcase_t sample = success;
     sample.feedback = k;
     sample.result_code = KERN_SUCCESS;
-    if (!save_case(s, &sample)) return 1;
-    snprintf(path, sizeof(path), "%s/%016" PRIx64 ".case", corpus_dir, case_hash(&sample));
+    if (save_case(s, &sample, NULL) != 1) return 1;
+    snprintf(path, sizeof(path), "%s/%016" PRIx64 ".case", corpus_dir, sample.feedback);
     testcase_t loaded;
     bool observed = false;
     if (!read_case(path, &loaded, &observed) || !observed || loaded.feedback != k ||
@@ -742,13 +1028,61 @@ static int selftest(void) {
     if (loaded_state->count != 1 || loaded_state->successful_count != 1) return 1;
     free(loaded_state->corpus[0]);
     free(loaded_state);
-    FILE *legacy = fopen(path, "wb");
+    response_t response = {0};
+    response.kr = KERN_SUCCESS;
+    response.scalar_count = 2;
+    response.byte_count = 4;
+    response.scalars[0] = 0x1234;
+    response.scalars[1] = 0x5678;
+    response.bytes[0] = 0x11;
+    response.bytes[1] = 0x22;
+    response.bytes[2] = 0x33;
+    response.bytes[3] = 0x44;
+    if (!response_content_valid(&response)) return 1;
+    uint64_t output_key = content_feedback_key(&sample, &response, 2);
+    response_t changed = response;
+    changed.bytes[3] ^= 1;
+    if (!same_response(&response, &changed, 2) ||
+        content_feedback_key(&sample, &changed, 2) != output_key) return 1;
+    changed.bytes[1] ^= 1;
+    if (same_response(&response, &changed, 2) ||
+        content_feedback_key(&sample, &changed, 2) == output_key) return 1;
+    changed = response;
+    changed.byte_count = MAX_BYTES + 1;
+    if (response_content_valid(&changed) || same_response(&response, &changed, 2)) return 1;
+    testcase_t output_sample = sample;
+    output_sample.feedback = output_key;
+    output_sample.result_scalars = response.scalar_count;
+    output_sample.result_bytes = (uint32_t)response.byte_count;
+    output_sample.reserved = CONTENT_FEEDBACK_NAMESPACE |
+        (2U << CONTENT_FEEDBACK_LIMIT_SHIFT);
+    if (!valid_case(&output_sample) || case_content_limit(&output_sample) != 2 ||
+        output_sample.feedback == sample.feedback ||
+        save_case(s, &output_sample, NULL) != 1 ||
+        save_case(s, &output_sample, NULL) != 0) return 1;
+    char output_path[1280];
+    snprintf(output_path, sizeof(output_path), "%s/c%016" PRIx64 ".case",
+        corpus_dir, output_sample.feedback);
+    loaded_state = calloc(1, sizeof(*loaded_state));
+    if (!loaded_state) return 1;
+    loaded_state->cfg = s->cfg;
+    load_corpus(loaded_state);
+    if (loaded_state->count != 2 || loaded_state->content_count != 1 ||
+        loaded_state->successful_count != 2) return 1;
+    for (size_t i = 0; i < loaded_state->count; i++) free(loaded_state->corpus[i]);
+    free(loaded_state);
+    unlink(output_path);
+    char legacy_path[1280];
+    snprintf(legacy_path, sizeof(legacy_path), "%s/%016" PRIx64 ".case",
+        corpus_dir, case_hash(&sample));
+    if (!strcmp(path, legacy_path) || rename(path, legacy_path) != 0) return 1;
+    FILE *legacy = fopen(legacy_path, "wb");
     if (!legacy) return 1;
     sample.version = 1;
     if (fwrite(&sample, 1, offsetof(testcase_t, result_code), legacy) !=
         offsetof(testcase_t, result_code)) return 1;
     fclose(legacy);
-    if (!read_case(path, &loaded, &observed) || observed ||
+    if (!read_case(legacy_path, &loaded, &observed) || observed ||
         loaded.version != CASE_VERSION) return 1;
     loaded_state = calloc(1, sizeof(*loaded_state));
     if (!loaded_state) return 1;
@@ -757,7 +1091,7 @@ static int selftest(void) {
     if (loaded_state->count != 1 || loaded_state->successful_count != 0) return 1;
     free(loaded_state->corpus[0]);
     free(loaded_state);
-    unlink(path);
+    unlink(legacy_path);
     rmdir(corpus_dir);
     rmdir(temp);
     for (size_t i = 0; i < s->count; i++) free(s->corpus[i]);
@@ -776,9 +1110,12 @@ int main(int argc, char **argv) {
     }
     config_t cfg = {.open_type=0, .selector_max=256, .max_bytes=1024,
         .max_scalars=8, .workers=1, .checkpoint_every=1, .duration=60,
-        .seed=(uint64_t)time(NULL)};
+        .seed=(uint64_t)time(NULL),
+        .output_feedback_bytes=DEFAULT_CONTENT_FEEDBACK_BYTES,
+        .output_feedback_limit=DEFAULT_CONTENT_FEEDBACK_LIMIT,
+        .output_feedback_probes=DEFAULT_CONTENT_FEEDBACK_PROBES};
     cfg.type_max = 4;
-    bool duration_set = false, iterations_set = false;
+    bool duration_set = false, iterations_set = false, feedback_tuning_set = false;
     const char *case_path = NULL;
     static struct option opts[] = {
         {"class", required_argument, 0, 'c'}, {"name", required_argument, 0, 'n'},
@@ -794,6 +1131,10 @@ int main(int argc, char **argv) {
         {"type-max", required_argument, 0, 'T'},
         {"selector-file", required_argument, 0, 'F'},
         {"success-bias", required_argument, 0, 'P'},
+        {"output-feedback-selector", required_argument, 0, 'O'},
+        {"output-feedback-bytes", required_argument, 0, 'Y'},
+        {"output-feedback-limit", required_argument, 0, 'L'},
+        {"output-feedback-probes", required_argument, 0, 'R'},
         {"help", no_argument, 0, 'h'}, {0,0,0,0}
     };
     optind = 2;
@@ -821,8 +1162,36 @@ int main(int argc, char **argv) {
         case 'C': if (num < 1 || num > 1000000) return 2; cfg.checkpoint_every = (uint32_t)num; break;
         case 'T': if (num > 255) return 2; cfg.type_max = (uint32_t)num; break;
         case 'P': if (num > 100) return 2; cfg.success_bias = (uint32_t)num; break;
+        case 'O':
+            if (num >= 65536) return 2;
+            cfg.output_feedback_selector = (uint32_t)num;
+            cfg.output_feedback_enabled = true;
+            break;
+        case 'Y':
+            if (num < 1 || num > MAX_BYTES) return 2;
+            cfg.output_feedback_bytes = (uint32_t)num;
+            feedback_tuning_set = true;
+            break;
+        case 'L':
+            if (num < 1 || num > MAX_CASES) return 2;
+            cfg.output_feedback_limit = (uint32_t)num;
+            feedback_tuning_set = true;
+            break;
+        case 'R':
+            if (num < 1 || num > SEEN_SLOTS / 2) return 2;
+            cfg.output_feedback_probes = (uint32_t)num;
+            feedback_tuning_set = true;
+            break;
         default: usage(stderr); return 2;
         }
+    }
+    if (feedback_tuning_set && !cfg.output_feedback_enabled) {
+        fprintf(stderr, "--output-feedback-selector is required with output feedback tuning\n");
+        return 2;
+    }
+    if (cfg.output_feedback_enabled && cfg.output_feedback_selector >= cfg.selector_max) {
+        fprintf(stderr, "Output feedback selector must be below --selector-max\n");
+        return 2;
     }
     if (!strcmp(argv[1], "list")) { list_services(cfg.service[0] ? cfg.service : NULL); return 0; }
     if (!strcmp(argv[1], "scan")) { scan_services(cfg.service[0] ? cfg.service : NULL, cfg.type_max); return 0; }

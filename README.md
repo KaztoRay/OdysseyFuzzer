@@ -152,6 +152,21 @@ The generic IOKit fuzzer also accepts `--success-bias 0-100` (default `0`). When
   --success-bias 50 --duration 300 --workdir runs/AppleM2ScalerCSCDriver-0
 ```
 
+### Output content feedback
+
+The generic IOKit fuzzer can opt in to output content feedback for one selector with `--output-feedback-selector N` (where `N` is below `--selector-max`). For successful calls with output, it hashes the initialized scalar values and up to `--output-feedback-bytes` returned bytes (default 1024). It confirms a new output against the same input on two fresh user-client connections before saving a separate `corpus/c<hash>.case`. `--output-feedback-limit` caps new output cases (default 512), and `--output-feedback-probes` caps confirmation attempts (default 4096); these tuning options require the selector option.
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class AppleM2ScalerCSCDriver --name AppleM2ScalerCSCDriver --type 0 \
+  --selector-max 64 --output-feedback-selector 11 \
+  --output-feedback-bytes 1024 --output-feedback-limit 512 \
+  --output-feedback-probes 4096 --duration 60 \
+  --workdir runs/AppleM2ScalerCSCDriver-output
+```
+
+The dedicated test Mac is offline, so this option still awaits remote build and validation. A distinct or confirmed output is an observation, not evidence of a vulnerability.
+
 Pass newline separated selector numbers in `--selector-file` to spend 90% of calls on those selectors while still exploring the full range. Input sizes favor common structure lengths. `profile --class CLASS --type N --selector-max 64` records empty-input results for one service and prints each selector before calling it. A return-code difference alone is not a validated security issue.
 
 To isolate a selector that may hang, run each call in its own process. The sweep stops and records the selector and PID if a timed-out process cannot be killed.

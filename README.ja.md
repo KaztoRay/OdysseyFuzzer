@@ -152,6 +152,21 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
   --success-bias 50 --duration 300 --workdir runs/AppleM2ScalerCSCDriver-0
 ```
 
+### 出力内容のフィードバック
+
+汎用 IOKit ファザーでは、`--output-feedback-selector N` を指定すると、1 つのセレクターに対する出力内容のフィードバックを有効にできます。`N` は `--selector-max` より小さくする必要があります。出力を伴う成功呼び出しについて、初期化済みのスカラー値と返されたバイト出力の先頭 `--output-feedback-bytes` バイトまで（既定値 1024）をハッシュ化します。新しい出力は同じ入力を新しいユーザークライアント接続 2 つで再実行して確認し、別の `corpus/c<hash>.case` に保存します。`--output-feedback-limit` は新しい出力ケース数（既定値 512）、`--output-feedback-probes` は確認の試行回数（既定値 4096）を制限します。これらの調整オプションにはセレクターの指定も必要です。
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class AppleM2ScalerCSCDriver --name AppleM2ScalerCSCDriver --type 0 \
+  --selector-max 64 --output-feedback-selector 11 \
+  --output-feedback-bytes 1024 --output-feedback-limit 512 \
+  --output-feedback-probes 4096 --duration 60 \
+  --workdir runs/AppleM2ScalerCSCDriver-output
+```
+
+専用テスト Mac がオフラインのため、この機能のリモートでのビルドと検証はまだ完了していません。異なる出力や再確認された出力だけでは脆弱性を証明できません。
+
 `--selector-file` にセレクター番号を 1 行ずつ指定すると、呼び出しの 90% をその番号に集中し、残りで全範囲を探索します。入力サイズは一般的な構造体の長さを優先します。`profile --class CLASS --type N --selector-max 64` は 1 つのサービスに対する空入力の結果を記録し、各呼び出しの直前にセレクターを表示します。戻りコードの違いだけでセキュリティ上の問題とは判断しません。
 
 停止し得るセレクターを切り分けるには、各呼び出しを別プロセスで実行します。タイムアウトしたプロセスを終了できない場合、実行器は停止し、そのセレクターと PID を記録します。

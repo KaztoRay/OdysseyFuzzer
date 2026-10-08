@@ -154,6 +154,21 @@ python3 scripts/campaign.py --targets targets/macos-kernel.tsv --per-target-seco
   --success-bias 50 --duration 300 --workdir runs/AppleM2ScalerCSCDriver-0
 ```
 
+### 출력 내용 피드백
+
+범용 IOKit 퍼저는 `--output-feedback-selector N`으로 한 셀렉터의 출력 내용 피드백을 선택적으로 켤 수 있습니다. `N`은 `--selector-max`보다 작아야 합니다. 출력이 있는 성공 호출에서 초기화된 스칼라 값과 반환된 바이트 출력 중 최대 `--output-feedback-bytes`바이트(기본값 1024)를 해시합니다. 새로운 출력은 동일 입력을 새 사용자 클라이언트 연결 두 개에서 다시 호출해 확인한 뒤 별도 `corpus/c<hash>.case`로 저장합니다. `--output-feedback-limit`는 새 출력 사례 수를 제한하고(기본값 512), `--output-feedback-probes`는 확인 시도 수를 제한합니다(기본값 4096). 이 조정 옵션에는 셀렉터 옵션도 필요합니다.
+
+```sh
+./build/odyssey-fuzz fuzz \
+  --class AppleM2ScalerCSCDriver --name AppleM2ScalerCSCDriver --type 0 \
+  --selector-max 64 --output-feedback-selector 11 \
+  --output-feedback-bytes 1024 --output-feedback-limit 512 \
+  --output-feedback-probes 4096 --duration 60 \
+  --workdir runs/AppleM2ScalerCSCDriver-output
+```
+
+전용 테스트 Mac이 오프라인 상태이므로 이 옵션의 원격 빌드와 검증은 아직 완료되지 않았습니다. 서로 다른 출력이나 반복 확인된 출력만으로 취약점을 입증할 수는 없습니다.
+
 `--selector-file`로 개행으로 구분된 셀렉터 번호를 주면 실행의 90%를 해당 번호에 집중하고 나머지는 전체 범위를 탐색합니다. 입력 길이는 흔한 구조체 크기를 우선 사용합니다. `profile --class CLASS --type N --selector-max 64`는 한 서비스의 빈 입력 호출 결과를 기록합니다. 각 호출 직전의 셀렉터를 표준 오류에 남기므로 호출이 멈춰도 마지막 시도를 확인할 수 있습니다. 프로파일 결과의 반환 코드 차이만으로 유효한 보안 취약점이라고 판단하지 않습니다.
 
 하나의 호출이 멈춰도 범위를 좁혀 확인하려면 각 셀렉터를 별도 프로세스에서 호출하는 실행기를 사용합니다. `--timeout`에 걸린 프로세스를 종료할 수 없는 경우 실행기를 중단하고 해당 셀렉터와 PID를 기록합니다.
