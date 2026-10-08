@@ -15,6 +15,16 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent.parent
 KNOWN = json.loads((ROOT / "known/known_issues.json").read_text(encoding="utf-8"))
+INTERNAL = json.loads((ROOT / "known/internal_findings.json").read_text(encoding="utf-8"))
+INTERNAL_KEYS = {
+    hashlib.sha256(f"internal_finding_v1:{cluster_id}".encode()).hexdigest(): cluster_id
+    for cluster_id in INTERNAL
+}
+REVIEWED_REPORTS = {
+    report_hash: cluster_id
+    for cluster_id, finding in INTERNAL.items()
+    for report_hash in finding["reviewed_report_sha256"]
+}
 
 
 def version_numbers(value: str | None) -> tuple[int, ...] | None:
@@ -127,14 +137,98 @@ def classify(known_id: str | None, text: str, environment: dict,
     return classify_details(known_id, text, environment, attribution)[0]
 
 
+def normalized_kernel_stack(text: str) -> tuple[int, ...] | None:
+    """Return panicked-thread LR offsets from the kernel text execution base.
+
+    The final low-address user-space return is excluded. Every other LR must
+    be in the kernel text range; an unrecognized kernel or kext frame fails
+    closed instead of being silently dropped from the identity.
+    """
+    panic = decoded_panic_text(text)
+    base_match = re.search(r"^Kernel text exec base:\s*0x([0-9a-fA-F]+)\s*$",
+                           panic, re.M)
+    if not base_match or "Panicked thread:" not in panic:
+        return None
+    base = int(base_match.group(1), 16)
+    thread_section = panic.split("Panicked thread:", 1)[1].split("\n\n", 1)[0]
+    addresses = []
+    for line in thread_section.splitlines():
+        if not re.match(r"^\s*lr\b", line):
+            continue
+        match = re.match(r"^\s*lr:\s*0x([0-9a-fA-F]+)\b", line)
+        if not match:
+            return None
+        addresses.append(int(match.group(1), 16))
+    if len(addresses) < 2 or not 0 < addresses[-1] < (1 << 48):
+        return None
+    offsets = tuple(address - base for address in addresses[:-1])
+    if any(offset < 0 or offset >= 0x10000000 for offset in offsets):
+        return None
+    return offsets
+
+
+def internal_cluster(text: str, report_hash: str) -> tuple[str, str] | None:
+    """Match reviewed report bytes or the complete stack on the same build.
+
+    Both reviewed 22-frame stacks match exactly on the same build. A merely
+    similar assertion or an extra frame must not become a duplicate.
+    """
+    reviewed = REVIEWED_REPORTS.get(report_hash)
+    if reviewed:
+        return reviewed, "reviewed_report_hash"
+    panic = decoded_panic_text(text)
+    message = panic_message(text)
+    if not re.fullmatch(
+        r"Mutex 0x[0-9a-fA-F]+ is unexpectedly owned by thread "
+        r"0x[0-9a-fA-F]+ @lock_mtx\.c:165", message
+    ):
+        return None
+    uuid_match = re.search(r"^Kernel UUID:\s*([0-9a-fA-F-]+)\s*$", panic, re.M)
+    build_match = re.search(r"^OS version:\s*(\S+)\s*$", panic, re.M)
+    version_match = re.search(r"^Kernel version:\s*(.+)$", panic, re.M)
+    stack = normalized_kernel_stack(text)
+    if not (uuid_match and build_match and version_match and stack):
+        return None
+    stack_hash = hashlib.sha256(
+        ",".join(f"{offset:x}" for offset in stack).encode("ascii")
+    ).hexdigest()
+    for cluster_id, finding in INTERNAL.items():
+        if (finding["assertion"] == "mutex_unexpected_owner_lock_mtx_165" and
+                uuid_match.group(1).upper() == finding["kernel_uuid"] and
+                build_match.group(1) == finding["os_build"] and
+                finding["kernel_version_marker"] in version_match.group(1) and
+                len(stack) == finding["normalized_kernel_frame_count"] and
+                stack_hash in finding["normalized_kernel_stack_sha256"]):
+            return cluster_id, "exact_normalized_kernel_stack"
+    return None
+
+
+def internal_details(key: str) -> dict:
+    cluster_id = INTERNAL_KEYS.get(key)
+    if cluster_id is None:
+        return {}
+    finding = INTERNAL[cluster_id]
+    return {
+        "internal_cluster_id": cluster_id,
+        "public_known_status": finding["public_known_status"],
+        "security_impact": finding["security_impact"],
+        "positive_isolated_replay_cases": finding["positive_isolated_replay_cases"],
+    }
+
+
 def fingerprint(text: str, report_hash: str, run: dict, pending: list) -> tuple[str, str]:
-    """Only merge nonidentical reports with a distinctive, stable panic message.
+    """Merge reviewed internal stacks or distinctive, stable panic messages.
 
     Generic traps and address-bearing messages use the exact report digest, so a
     distinct fault site in the same extension cannot disappear as a duplicate.
     Run metadata and pending inputs do not establish the cause of a panic.
     """
     del run, pending
+    reviewed = internal_cluster(text, report_hash)
+    if reviewed:
+        cluster_id, strength = reviewed
+        key = hashlib.sha256(f"internal_finding_v1:{cluster_id}".encode()).hexdigest()
+        return key, strength
     line = panic_line(text)
     if not line or len(line) >= 1000:
         return report_hash, "exact_report"
@@ -193,6 +287,7 @@ def report_path(item: dict, manifest_path: Path) -> Path | None:
 CLASSIFICATION_STRENGTH = {
     "unattributed_panic_candidate": 0,
     "unverified_new_candidate": 1,
+    "unverified_panic_candidate": 1,
     "unexpected_panic_during_known_test": 1,
     "known_path_unverified_signature": 1,
     "known_path_unverified_version": 2,
@@ -278,8 +373,13 @@ def main() -> int:
                 continue
             timestamp = datetime.now(timezone.utc).isoformat()
             text = raw.decode("utf-8", errors="replace")
+            key, strength = fingerprint(text, digest, run, pending)
             classification, matched_id, matched_signature = classify_details(
                 known_id, text, data.get("environment") or {}, attribution)
+            if key in INTERNAL_KEYS and classification == "unverified_new_candidate":
+                # A reviewed panic cluster is reproducible, but its public
+                # duplicate status and novelty are still unconfirmed.
+                classification = "unverified_panic_candidate"
             observation = db.execute(
                 "INSERT OR IGNORE INTO report_observations "
                 "(report_sha256, collection_id, run_id, manifest_path, "
@@ -302,16 +402,16 @@ def main() -> int:
                             digest, collection_id))
             previous_report = db.execute(
                 "SELECT fingerprint FROM reports WHERE sha256=?", (digest,)).fetchone()
-            if previous_report:
-                affected_keys.add(previous_report[0])
+            if previous_report and previous_report[0] == key:
+                affected_keys.add(key)
                 duplicate_reports += 1
                 continue
-            key, strength = fingerprint(text, digest, run, pending)
             existing = db.execute("SELECT 1 FROM findings WHERE fingerprint=?", (key,)).fetchone()
             if existing:
                 db.execute("UPDATE findings SET last_seen=?, occurrences=occurrences+1 WHERE fingerprint=?",
                            (timestamp, key))
-                duplicate_reports += 1
+                if not previous_report:
+                    duplicate_reports += 1
             else:
                 db.execute("INSERT INTO findings "
                            "(fingerprint, first_seen, last_seen, occurrences, classification, "
@@ -322,10 +422,23 @@ def main() -> int:
                             int(bool(matched_signature))))
                 newly_grouped.append({"fingerprint": key, "classification": classification,
                                       "known_issue_id": matched_id, "strength": strength,
-                                      "report": str(report)})
+                                      "report": str(report), **internal_details(key)})
                 new_keys.add(key)
-            db.execute("INSERT INTO reports VALUES (?,?,?,?)", (digest, key, str(report), timestamp))
+            if previous_report:
+                # Reclassify reports already stored by an older exact-byte-only
+                # triager. Report identity and observations remain unchanged.
+                db.execute("UPDATE reports SET fingerprint=? WHERE sha256=?", (key, digest))
+                affected_keys.add(previous_report[0])
+                duplicate_reports += 1
+            else:
+                db.execute("INSERT INTO reports VALUES (?,?,?,?)",
+                           (digest, key, str(report), timestamp))
             affected_keys.add(key)
+    # A report may migrate from its former exact digest to a reviewed internal
+    # cluster. Recount from report identities so old and new findings agree.
+    db.execute("UPDATE findings SET occurrences=(SELECT COUNT(*) FROM reports "
+               "WHERE reports.fingerprint=findings.fingerprint)")
+    db.execute("DELETE FROM findings WHERE occurrences=0")
     for key in sorted(affected_keys):
         evidence = db.execute(
             "SELECT o.classification, o.matched_known_issue_id, o.matched_signature "
@@ -351,7 +464,7 @@ def main() -> int:
                        "known_signature_verified=? WHERE fingerprint=?",
                        (*next_state, key))
             update = {"fingerprint": key, "classification": best[0],
-                      "known_issue_id": best[1]}
+                      "known_issue_id": best[1], **internal_details(key)}
             if key in new_keys:
                 for item in newly_grouped:
                     if item["fingerprint"] == key:
@@ -363,8 +476,12 @@ def main() -> int:
     if args.list:
         rows = db.execute("SELECT fingerprint, classification, known_issue_id, occurrences, "
                           "strength, representative_report FROM findings ORDER BY first_seen").fetchall()
-        print(json.dumps([dict(zip(("fingerprint", "classification", "known_issue_id",
-                                    "occurrences", "strength", "report"), row)) for row in rows]))
+        print(json.dumps([
+            {**dict(zip(("fingerprint", "classification", "known_issue_id",
+                         "occurrences", "strength", "report"), row)),
+             **internal_details(row[0])}
+            for row in rows
+        ]))
     else:
         print(json.dumps({"new_findings": newly_grouped,
                           "updated_findings": updated_findings,

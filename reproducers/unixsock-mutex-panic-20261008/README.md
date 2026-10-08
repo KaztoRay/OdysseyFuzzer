@@ -11,8 +11,9 @@ steps from that input; none is proven minimal.
 | [`prefix-8-steps.case`](prefix-8-steps.case) | 0–7 | `7c035cbab3483097445eade7706608cda5f2a13261b75bb668e1d168286e8b06` | Same mutex panic at 20:50:07.835 KST |
 | [`minimized-5-steps.case`](minimized-5-steps.case) | 0, 2, 5, 6, 7 | `c1b38a4546063478772329b2d2316b41ff5ade6762ff7f86ce55c0a8db079f25` | Same mutex panic at 20:54:14.306 KST |
 | [`minimized-4-steps.case`](minimized-4-steps.case) | 0, 2, 6, 7 | `b44cf751864f30b8731ca013d9b653ffb6ad065b0dcbe40d0a3392613d595ce1` | Same mutex panic twice, at 20:59:38.340 and 21:04:14.372999 KST |
+| [`minimized-3-steps.case`](minimized-3-steps.case) | 0, 2, 6 | `49884c66db67524e4468bf9f25c85f3c11df88356592314fdf43689b985a6a39` | Same mutex panic at 21:09:10.760355 KST; clean-boot repeat pending |
 
-All six positive isolated replays were run in fresh work directories on the dedicated
+All seven positive isolated replays were run in fresh work directories on the dedicated
 Mac, not on the local PC. Each produced `Mutex ... unexpectedly owned ...
 @lock_mtx.c:165`. The original input's first replay involved
 `odyssey-unixsock` PID 1417, process uptime 0.653 seconds, and report SHA-256
@@ -53,22 +54,34 @@ outside Git under `evidence/unixsock-panic-2026-10-08-drop-peer-repeat` on the
 dedicated Mac. Two positive direct replays are still too few to establish a
 reproduction rate or minimum case size.
 
+A three-step case retaining original steps 0, 2, and 6 caused the same mutex
+panic in its first isolated replay at 21:09:10.760355 KST. The task was PID
+1416 with process uptime 0.760428 seconds. The report SHA-256 is
+`79ec74920a6c1389222d775a843d4e395583c465ad05224978f416ee15ee085a`.
+It has the same kernel UUID and assertion as the earlier reports. Its 22
+slide-normalized LR frames exactly match the earlier 19:06:53 KST report; one
+frame differs by 0x68 from the canonical nine-report variant. This remains
+one internal cluster. A three-step variant retaining steps 0, 2, and 7
+returned normally once with feedback `8448f611af1e7b0e`; that single result
+does not rule out a panic on another run. A clean-boot repeat of the positive
+three-step case has no confirmed outcome yet.
+
 The original panic reports are retained outside Git because they may contain
 device information. Sync a case to the dedicated Mac before replaying it,
 then use a fresh work directory on hardware that may safely reboot:
 
 ```sh
 ./build/odyssey-unixsock replay \
-  --case reproducers/unixsock-mutex-panic-20261008/minimized-4-steps.case \
+  --case reproducers/unixsock-mutex-panic-20261008/minimized-3-steps.case \
   --workdir runs/unixsock-mutex-replay-new
 ```
 
 The gated fuzzing panic and all isolated replay panics belong to one
-internally deduplicated cluster of ten confirmed reports, not ten vulnerabilities.
+internally deduplicated cluster of eleven confirmed reports, not eleven vulnerabilities.
 The gated run's last completion marker was for case 96; case 97 was
 acknowledged, and a different next input survived in the remote pending file.
 The gated run alone does not identify its exact trigger. Isolated replays show
-that the original and three smaller inputs can each produce this panic. The
+that the original and four smaller inputs can each produce this panic. The
 essential step or steps, root cause, security impact, public duplicate status,
 and novelty remain unconfirmed. This is not labelled as a CVE or a confirmed
 zero-day.

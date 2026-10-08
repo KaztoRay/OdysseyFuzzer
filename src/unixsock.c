@@ -430,7 +430,8 @@ static int create_pending(const config_t *cfg, char *path, size_t cap) {
     return fd;
 }
 
-static bool write_pending(int fd, const unixsock_case_t *tc) {
+/* In gate mode, the receiver syncs the exact input before execution. */
+static bool write_pending(int fd, const unixsock_case_t *tc, bool sync) {
     const uint8_t *p = (const uint8_t *)tc;
     size_t left = sizeof(*tc);
     off_t off = 0;
@@ -440,7 +441,7 @@ static bool write_pending(int fd, const unixsock_case_t *tc) {
         if (n <= 0) return false;
         p += n; left -= (size_t)n; off += n;
     }
-    return fsync(fd) == 0;
+    return !sync || fsync(fd) == 0;
 }
 
 static bool write_run_marker(const config_t *cfg, const char *name, int status) {
@@ -556,7 +557,8 @@ static bool load_corpus(const config_t *cfg, int pending_fd) {
         result_t saved_result = tc.result;
         tc.feedback = 0;
         memset(&tc.result, 0, sizeof(tc.result));
-        if ((pending_fd >= 0 && !write_pending(pending_fd, &tc)) ||
+        if ((pending_fd >= 0 &&
+             !write_pending(pending_fd, &tc, !case_gate_enabled)) ||
             !execute_case_gated(&tc)) { ok = false; break; }
         corpus_reobserved++;
         if (saved_feedback != tc.feedback ||
@@ -1030,7 +1032,8 @@ static void usage(FILE *out) {
         "permits one socket endpoint right per v2 case.\n"
         "Replay honors stored v1/v2 semantics; v1 may pass socket rights "
         "and an extra fd 0 in malformed mode 5.\n"
-        "A pending-unixsock-PID.case is synchronized before each execution.\n"
+        "A pending-unixsock-PID.case is synchronized before each execution "
+        "unless the case gate synchronizes the input before ACK.\n"
         "--case-gate-stdio reserves stdout for framed case records and stdin "
         "for ACKs. Use scripts/remote-case-gate.py to receive them.\n");
 }
@@ -1047,7 +1050,7 @@ static int selftest(void) {
     char pending[PATH_MAX] = {0};
     int pending_fd = ok ? create_pending(&cfg, pending, sizeof(pending)) : -1;
     if (ok) ok = pending_fd >= 0 && valid_case(&tc) &&
-        write_pending(pending_fd, &tc);
+        write_pending(pending_fd, &tc, true);
     if (pending_fd >= 0 && close(pending_fd)) ok = false;
     if (ok) ok = read_case(pending, &loaded) &&
         memcmp(&tc, &loaded, sizeof(tc)) == 0;
@@ -1338,7 +1341,7 @@ int main(int argc, char **argv) {
         }
         unixsock_case_t tc;
         generate_case(&tc, cfg.socket_rights);
-        if (!write_pending(pending_fd, &tc)) {
+        if (!write_pending(pending_fd, &tc, !case_gate_enabled)) {
             perror("pending case"); status = 1; break;
         }
         if (!execute_case_gated(&tc)) {

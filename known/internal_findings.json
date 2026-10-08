@@ -1,0 +1,50 @@
+{
+  "af_unix_mutex_lock_mtx_165_26A434": {
+    "public_known_status": "unconfirmed",
+    "security_impact": "unconfirmed",
+    "kernel_uuid": "95D4D299-EB6D-3F85-8B6D-B9F00605F492",
+    "os_build": "26A434",
+    "kernel_version_marker": "xnu-13432.1.9~1/RELEASE_ARM64_T8112",
+    "assertion": "mutex_unexpected_owner_lock_mtx_165",
+    "normalized_kernel_frame_count": 22,
+    "normalized_kernel_stack_sha256": [
+      "1a1e35f3dd46d8dd0abfcf132d6e67b37ca31554724d45a85831f1aa53f893a7",
+      "b8bcf56b701eeb5044147182b20cd1e32d94b686aff58e24b753c90f6c6ba960"
+    ],
+    "reviewed_report_sha256": [
+      "d889b971c2aad000c6f24c7a0d912821d79dd8424ca8e13e4c3e218d816fdd98",
+      "608a4f7caae58ef62802538fc457768d899794180d537e3fe1cb354f9ba16315",
+      "ee876cb75c0aaacee20912cf3bfa0b2698f8605be3997ec799f7d61671e01ea9",
+      "a693e05d91bb98e947b962f789fe2c4ba5290f8286867fb8087a735a6aafb220",
+      "9b40fac5664818c5f0f70172dd13fc8f02a2dbbb5315a49a6f9e8f50a5f32ed4",
+      "1f0414e87674a3f85666e797378667f43a2ccb9bc18f3467116d570cf3dec88d",
+      "ed4bba0c6b8c9f409436a8c7f8278af28da3a799fa51d8b431591092d2d6e1b9",
+      "8055b5600fec7bde4e5a6df26cae93e668f1215cb59d2b51236bee527991dec6",
+      "0725967a5a0ac27e6f6cbbd674465ca28f136244a612971a7bb4d26f0f3340ea",
+      "9bd5a187b89c2d6b648b792175887a97d1130f35f396707391b7318914bbacb5",
+      "79ec74920a6c1389222d775a843d4e395583c465ad05224978f416ee15ee085a"
+    ],
+    "positive_isolated_replay_cases": [
+      {
+        "path": "reproducers/unixsock-mutex-panic-20261008/input.case",
+        "sha256": "900270ff9cddd3f156eac0d961963bf1a01c2295cba174ce97adf03035018cdc"
+      },
+      {
+        "path": "reproducers/unixsock-mutex-panic-20261008/prefix-8-steps.case",
+        "sha256": "7c035cbab3483097445eade7706608cda5f2a13261b75bb668e1d168286e8b06"
+      },
+      {
+        "path": "reproducers/unixsock-mutex-panic-20261008/minimized-5-steps.case",
+        "sha256": "c1b38a4546063478772329b2d2316b41ff5ade6762ff7f86ce55c0a8db079f25"
+      },
+      {
+        "path": "reproducers/unixsock-mutex-panic-20261008/minimized-4-steps.case",
+        "sha256": "b44cf751864f30b8731ca013d9b653ffb6ad065b0dcbe40d0a3392613d595ce1"
+      },
+      {
+        "path": "reproducers/unixsock-mutex-panic-20261008/minimized-3-steps.case",
+        "sha256": "49884c66db67524e4468bf9f25c85f3c11df88356592314fdf43689b985a6a39"
+      }
+    ]
+  }
+}

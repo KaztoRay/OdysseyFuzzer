@@ -225,6 +225,89 @@ class PanicEvidenceTests(unittest.TestCase):
                          "distinct_panic_text_and_kext")
         self.assertEqual(db.execute("SELECT occurrences FROM findings").fetchone()[0], 2)
 
+    def test_reviewed_mutex_stacks_group_across_slides_but_reject_extra_frame(self) -> None:
+        run = create_run(self.base, "mutex-cluster", self.now - 100)
+        offsets = (0x54218, 0x1e18f0, 0x1df714, 0x31f4, 0x5453c,
+                   0x9859f0, 0x988e2c, 0x6bc98, 0x6a8060, 0x6a48b4,
+                   0x6a5780, 0x68b734, 0x68be1c, 0x5da070, 0x6a4d9c,
+                   0x688474, 0x69208c, 0x691fc0, 0x6a20e4, 0x796228,
+                   0x1df7a8, 0x31f4)
+
+        def sanitized_report(base: int, incident: int, *, variant: bool = False,
+                             extra_kernel: bool = False) -> str:
+            frames = list(offsets)
+            if variant:
+                frames[9] -= 0x68
+            panic = (
+                f"panic(cpu {incident} caller 0x{base + 0x988e2c:x}): "
+                f"Mutex 0x{base + 0x1200000:x} is unexpectedly owned by "
+                f"thread 0x{base + 0x1300000:x} @lock_mtx.c:165\n"
+                "OS version: 26A434\n"
+                "Kernel version: Darwin Kernel Version 27.0.0: "
+                "xnu-13432.1.9~1/RELEASE_ARM64_T8112\n"
+                "Kernel UUID: 95D4D299-EB6D-3F85-8B6D-B9F00605F492\n"
+                f"Kernel text exec base: 0x{base:x}\n"
+                "Panicked thread: 0x123, backtrace: 0x456\n" +
+                "".join(f"  lr: 0x{base + offset:x}  fp: 0x123\n" for offset in frames) +
+                (f"  lr: 0x{base + 0x20000000:x}  fp: 0x123\n"
+                 if extra_kernel else "") +
+                "  lr: 0x19296544c  fp: 0x0\n\n"
+            )
+            return json.dumps({"panicString": panic, "incident": incident})
+
+        for index, (base, variant, extra_kernel) in enumerate(
+            ((0xfffffe003f5c4000, False, False),
+             (0xfffffe004f5c4000, False, False),
+             (0xfffffe005f5c4000, True, False),
+             (0xfffffe006f5c4000, False, True)), 1
+        ):
+            create_report(self.reports, f"Kernel-mutex-{index}.panic",
+                          sanitized_report(base, index, variant=variant,
+                                           extra_kernel=extra_kernel), self.now - 20)
+        end = run / "run-end"
+        end.write_text("completed\n")
+        os.utime(end, (self.now - 10, self.now - 10))
+        self.collect(run)
+        result, db = self.triage(run)
+        self.assertEqual(len(result["new_findings"]), 2)
+        cluster = [item for item in result["new_findings"]
+                   if item.get("internal_cluster_id")][0]
+        self.assertEqual(cluster["strength"], "exact_normalized_kernel_stack")
+        self.assertEqual(cluster["classification"], "unverified_panic_candidate")
+        self.assertEqual(cluster["public_known_status"], "unconfirmed")
+        self.assertIsNone(cluster["known_issue_id"])
+        self.assertEqual(db.execute("SELECT occurrences FROM findings WHERE fingerprint=?",
+                                    (cluster["fingerprint"],)).fetchone()[0], 3)
+        self.assertEqual({item["strength"] for item in result["new_findings"]},
+                         {"exact_normalized_kernel_stack", "exact_report"})
+        self.assertEqual(len(cluster["positive_isolated_replay_cases"]), 5)
+
+        # Older triagers stored each address-bearing panic as an exact-byte
+        # finding. Reingesting the manifest folds only the three exact-stack
+        # rows into the reviewed cluster and retains all report identities.
+        legacy_db = self.base / "legacy-mutex.sqlite"
+        with sqlite3.connect(legacy_db) as previous:
+            previous.execute("CREATE TABLE findings (fingerprint TEXT PRIMARY KEY, "
+                             "first_seen TEXT, last_seen TEXT, occurrences INTEGER, "
+                             "classification TEXT, known_issue_id TEXT, signature TEXT, "
+                             "strength TEXT, representative_report TEXT)")
+            previous.execute("CREATE TABLE reports (sha256 TEXT PRIMARY KEY, "
+                             "fingerprint TEXT, path TEXT, seen_at TEXT)")
+            for report in sorted((run / "panics/reports").glob("*.panic")):
+                digest = hashlib.sha256(report.read_bytes()).hexdigest()
+                previous.execute("INSERT INTO findings VALUES (?,?,?,?,?,?,?,?,?)",
+                                 (digest, "before", "before", 1, "unverified_new_candidate",
+                                  None, "old signature", "exact_report", str(report)))
+                previous.execute("INSERT INTO reports VALUES (?,?,?,?)",
+                                 (digest, digest, str(report), "before"))
+        run_script(TRIAGE, run, "--database", legacy_db)
+        with sqlite3.connect(legacy_db) as migrated:
+            self.assertEqual(migrated.execute("SELECT COUNT(*) FROM findings").fetchone()[0], 2)
+            self.assertEqual(migrated.execute("SELECT COUNT(*) FROM reports").fetchone()[0], 4)
+            self.assertEqual(migrated.execute("SELECT occurrences FROM findings "
+                                              "WHERE fingerprint=?",
+                                              (cluster["fingerprint"],)).fetchone()[0], 3)
+
     def test_changed_report_copy_is_rejected_by_manifest_checksum(self) -> None:
         run = create_run(self.base, "tampered", self.now - 100)
         create_report(self.reports, "Kernel-tampered.panic", "original report", self.now - 20)
