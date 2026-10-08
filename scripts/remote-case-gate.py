@@ -55,6 +55,17 @@ def sync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def create_missing_directories(path: Path) -> None:
+    missing = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700)
+        sync_directory(directory.parent)
+
+
 def read_exact(fd: int, count: int, allow_eof: bool = False,
                idle_timeout: Optional[int] = None) -> Optional[bytes]:
     chunks = []
@@ -182,6 +193,7 @@ class SequenceState:
 
 
 def make_evidence(directory: Path, manifest: dict) -> int:
+    create_missing_directories(directory.parent)
     directory.mkdir(mode=0o700)
     sync_directory(directory.parent)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -385,6 +397,7 @@ def extract(args: argparse.Namespace) -> int:
         if args.output_dir is None:
             raise EvidenceError("--output-dir is required with --recent")
         sequences = list(state.case_offsets)[-args.recent:]
+        create_missing_directories(args.output_dir.parent)
         args.output_dir.mkdir(mode=0o700)
         sync_directory(args.output_dir.parent)
         destinations = [args.output_dir /
