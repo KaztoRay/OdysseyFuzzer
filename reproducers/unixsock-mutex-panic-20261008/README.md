@@ -11,9 +11,9 @@ steps from that input; none is proven minimal.
 | [`prefix-8-steps.case`](prefix-8-steps.case) | 0–7 | `7c035cbab3483097445eade7706608cda5f2a13261b75bb668e1d168286e8b06` | Same mutex panic at 20:50:07.835 KST |
 | [`minimized-5-steps.case`](minimized-5-steps.case) | 0, 2, 5, 6, 7 | `c1b38a4546063478772329b2d2316b41ff5ade6762ff7f86ce55c0a8db079f25` | Same mutex panic at 20:54:14.306 KST |
 | [`minimized-4-steps.case`](minimized-4-steps.case) | 0, 2, 6, 7 | `b44cf751864f30b8731ca013d9b653ffb6ad065b0dcbe40d0a3392613d595ce1` | Same mutex panic twice, at 20:59:38.340 and 21:04:14.372999 KST |
-| [`minimized-3-steps.case`](minimized-3-steps.case) | 0, 2, 6 | `49884c66db67524e4468bf9f25c85f3c11df88356592314fdf43689b985a6a39` | Same mutex panic at 21:09:10.760355 KST; clean-boot repeat pending |
+| [`minimized-3-steps.case`](minimized-3-steps.case) | 0, 2, 6 | `49884c66db67524e4468bf9f25c85f3c11df88356592314fdf43689b985a6a39` | Same mutex panic twice, at 21:09:10.760355 and 21:18:31.467596 KST |
 
-All seven positive isolated replays were run in fresh work directories on the dedicated
+All eight positive isolated replays were run in fresh work directories on the dedicated
 Mac, not on the local PC. Each produced `Mutex ... unexpectedly owned ...
 @lock_mtx.c:165`. The original input's first replay involved
 `odyssey-unixsock` PID 1417, process uptime 0.653 seconds, and report SHA-256
@@ -63,8 +63,39 @@ slide-normalized LR frames exactly match the earlier 19:06:53 KST report; one
 frame differs by 0x68 from the canonical nine-report variant. This remains
 one internal cluster. A three-step variant retaining steps 0, 2, and 7
 returned normally once with feedback `8448f611af1e7b0e`; that single result
-does not rule out a panic on another run. A clean-boot repeat of the positive
-three-step case has no confirmed outcome yet.
+does not rule out a panic on another run. The same positive three-step case
+was replayed after a clean boot with no preceding candidate on that boot.
+The second replay started at 21:18:30 KST and caused the same panic at
+21:18:31.467596 KST; the task was PID 1477 with process uptime 1.467658
+seconds. The report was generated later at 21:39:10 KST and has SHA-256
+`45c820e281af5219768c4f3e573856f47cf0093493d3d7363dd2ee041f5b0aec`.
+The kernel UUID and assertion match. Its first 22 slide-normalized LR frames
+exactly match the canonical tenth report, while one frame differs by 0x68
+from the first three-step report. Two positive direct replays remain too few
+to establish a reproduction rate or minimum case size.
+
+Remote decoding of the exact version 2 case (`reserved=1`, socket-rights mode)
+gives this sequence:
+
+1. `sendmsg` on stream socket endpoint 0 with 23 payload bytes and two
+   `SCM_RIGHTS` descriptors: endpoint 0 itself, then `/dev/null`.
+2. Close endpoint 0.
+3. Call `shutdown(..., SHUT_RDWR)` on peer endpoint 1.
+
+The input permits one live socket endpoint in its rights payload. On the
+dedicated Mac, `kernel.release.t8112` and the boot KernelCache identify the
+same kernel UUID as the panic reports,
+`95D4D299-EB6D-3F85-8B6D-B9F00605F492`. After subtracting the KernelCache
+slide `0x3ccbc000`, panicked-thread LR #7 resolves to `_lck_mtx_lock+0x86c`.
+Disassembly of the exact function addressed by LR #8 references `unp_lock`
+and `uipc_usrreq.c`; LR #9 and #10 also reference `xnu/bsd/kern/uipc_usrreq.c`
+and `unp_conn`. Lower syscall frames show extraction of `fd` and `how`,
+`file_socket`, and validation of `how <= 2`. This on-device, UUID-matched
+evidence supports a panic inside `shutdown(fd, SHUT_RDWR)` before that call
+returned. Socket cleanup or garbage collection may be involved, but no
+KDK/dSYM is available to establish the exact internal function names or
+causal defect. Exploitability, public-issue matching, and novelty remain
+unconfirmed; this case is not labelled a CVE or a confirmed zero-day.
 
 The original panic reports are retained outside Git because they may contain
 device information. Sync a case to the dedicated Mac before replaying it,
@@ -77,7 +108,7 @@ then use a fresh work directory on hardware that may safely reboot:
 ```
 
 The gated fuzzing panic and all isolated replay panics belong to one
-internally deduplicated cluster of eleven confirmed reports, not eleven vulnerabilities.
+internally deduplicated cluster of twelve confirmed reports, not twelve vulnerabilities.
 The gated run's last completion marker was for case 96; case 97 was
 acknowledged, and a different next input survived in the remote pending file.
 The gated run alone does not identify its exact trigger. Isolated replays show

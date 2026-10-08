@@ -92,6 +92,20 @@
       "source_macos_version": "27.0.1",
       "source_macos_build": "26A434",
       "description": "New deduplicated Mach VM v2 cases from a 120-second run seeded by the separate read-only v1 corpus; no kernel panic reports."
+    },
+    {
+      "path": "unixsock-mode3-gate-smoke-2026-10-08.tar.gz",
+      "fuzzer": "unixsock",
+      "sha256": "dd10056be8af345c47c5418e6e55d86a3abaa6643ee2ef8bbcdabbe052b0c362",
+      "case_count": 28,
+      "case_format_version": 2,
+      "case_mode": "reserved=3",
+      "source_code_commit": "6e82d63",
+      "source_unixsock_sha256": "524a3bc154ef1f033dbed4d6186699f19565b3298e7bd3bb1306907bb483fcad",
+      "source_binary_sha256": "ca6f2a27650853c1d5d5b42e7f8cc954421e5e2c557774bea7feceba36fd906e",
+      "source_macos_version": "27.0.1",
+      "source_macos_build": "26A434",
+      "description": "Distinct feedback cases from a 32-case gated smoke run on the dedicated Mac; reusable observations, not proof of safety or exploitability."
     }
   ]
 }
