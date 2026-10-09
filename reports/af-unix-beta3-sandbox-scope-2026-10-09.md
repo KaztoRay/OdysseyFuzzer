@@ -1,6 +1,6 @@
 # AF_UNIX panic: tested App Sandbox reachability and attack scope
 
-**Status (2026-10-09):** On one dedicated Mac mini, the AF_UNIX trigger caused a whole-machine panic and reboot when run both as `nobody` and from a signed, minimally entitled macOS App Sandbox app on macOS 27.2 beta 3 (`26B5101f`). These observations are one internally deduplicated finding. They establish local system-wide denial of service by code already executing on the Mac, including code in the tested App Sandbox. They do not establish an unauthenticated remote trigger, sandbox escape, memory corruption, privilege escalation, or code execution obtained through the bug. No Apple report has been submitted.
+**Status (2026-10-09):** On one dedicated Mac mini, the AF_UNIX trigger caused a whole-machine panic and reboot when run both as `nobody` and from a signed, minimally entitled macOS App Sandbox app on macOS 27.2 beta 3 (`26B5101f`). These observations are one internally deduplicated finding. They establish local system-wide denial of service by code already executing on the Mac, including code in the tested App Sandbox. They do not establish an unauthenticated remote trigger, sandbox escape, memory corruption, privilege escalation, or code execution obtained through the bug. Apple received [report `OE1104436748583`](apple-af-unix-submission-receipt-2026-10-09.md).
 
 ## Attacker prerequisite and observed impact
 

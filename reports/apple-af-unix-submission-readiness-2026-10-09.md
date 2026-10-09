@@ -1,6 +1,6 @@
-# Private Apple submission readiness — AF_UNIX local denial of service
+# Private Apple submission record — AF_UNIX local denial of service
 
-**Status (2026-10-09):** The original evidence packet, a separate latest-beta `nobody` reproduction, and a signed App Sandbox reproduction are prepared. At the user's request, Apple submission is deferred while realistic exploitability is assessed. Keep the report and attachments private.
+**Status (2026-10-09):** Apple received [report `OE1104436748583`](apple-af-unix-submission-receipt-2026-10-09.md). The submitted finding covers the original release evidence, latest-beta `nobody` reproduction, and signed App Sandbox reproduction. Keep the report and raw evidence private while Apple reviews it.
 
 ## What is established
 
@@ -19,15 +19,15 @@ The screenshots show the original report's extracted fields and the preflight re
 
 A later gated run produced [another panic in the same internal mutex cluster](af-unix-mutex-panic-variant-2026-10-09.md), not a second vulnerability. Its original panic report and post-event screenshot are preserved separately under ignored `runs/unixsock-bounty-screen-20261009-1254-evidence/`. The last uncompleted input is only a candidate. The standalone `nobody` PoC and the original reports from both OS builds are the primary submission evidence. The earlier ZIP predates the beta run and does not contain its report.
 
-Apple's [report guidelines](https://security.apple.com/bounty/guidelines/) call for a reliable PoC, concise numbered steps, direct attachment of the PoC, and a crash log. The screenshots supplement those files and are not a substitute for the originals. If submitted later, the Apple portal should receive the source, binary, original `.panic` from each tested build, and selected screenshots as attachments; the ZIP is a convenience copy of the earlier release-build evidence only.
+Apple's [report guidelines](https://security.apple.com/bounty/guidelines/) call for a reliable PoC, concise numbered steps, direct attachment of the PoC, and a crash log. The screenshots supplement those files and are not a substitute for the originals. The submitted packet contains the original `.panic` from each tested build, the standalone source and binary, and the sandbox evidence; the older ZIP described above was not submitted.
 
 ## Open eligibility questions
 
-1. Apple requires product findings to affect the latest publicly available version, **including beta versions**, for bounty eligibility. The identical standalone binary reproduced the assertion on [macOS 27.2 beta 3 (26B5101f)](https://developer.apple.com/news/releases/?id=10052026c), the latest identified public beta on 2026-10-09. Recheck this condition when a report is actually submitted; Apple may have published a later build by then.
+1. Apple requires product findings to affect the latest publicly available version, **including beta versions**, for bounty eligibility. The identical standalone binary reproduced the assertion on [macOS 27.2 beta 3 (26B5101f)](https://developer.apple.com/news/releases/?id=10052026c), the latest identified public beta on 2026-10-09. Apple's eligibility assessment is pending.
 2. Apple's [Target Flags guidance](https://security.apple.com/bounty/target-flags) says it generally does not reward assertion failures unless the crash is plausibly exploitable in a real-world attack. Current evidence proves availability loss, not an exploit primitive. Apple may still consider a security impact outside named [categories](https://security.apple.com/bounty/categories/) under its [guidelines](https://security.apple.com/bounty/guidelines/), but there is no stated local-denial-of-service reward or amount.
 3. Public and private duplicate status is unresolved. Apple's old [CVE-2009-2194 advisory](https://support.apple.com/en-us/104141) describes a local-socket file-descriptor-sharing synchronization issue that caused system shutdown; its age and summary do not establish that this finding has the same root cause. A bounded check of current public advisories did not identify an exact match.
-4. The record now has two independent release-build standalone positive observations (one as `nobody`), one beta-build `nobody` positive observation, and one beta-build signed App Sandbox positive observation. This is not a statistical reproduction rate. Human review of the report and original evidence is pending before any portal submission.
+4. The record has two independent release-build standalone positive observations (one as `nobody`), one beta-build `nobody` positive observation, and one beta-build signed App Sandbox positive observation. This is not a statistical reproduction rate. Apple's review is pending.
 
-## Decision rule
+## Next steps
 
-Do not submit yet: the user asked to investigate realistic exploitability before filing. The tested App Sandbox prerequisite is confirmed, but the one-factor results favor a read-side self-reference mutex assertion and no stronger primitive has been observed. Continue bounded private analysis of whether any less privileged input reaches the trigger and whether a genuinely nonfatal variant crosses a security boundary. Do not claim a zero-day, CVE, guaranteed bounty, Target Flag, or exploitability beyond the demonstrated crash.
+Track Apple's response under `OE1104436748583` and answer any reproduction questions with the preserved originals. The tested App Sandbox prerequisite is confirmed, but no stronger primitive has been observed. Do not claim a zero-day, CVE, guaranteed bounty, Target Flag, or exploitability beyond the demonstrated crash.

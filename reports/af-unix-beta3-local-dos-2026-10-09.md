@@ -1,6 +1,6 @@
 # AF_UNIX mutex panic reproduced on macOS 27.2 beta 3
 
-**Status:** Confirmed one controlled, non-administrator reproduction on the dedicated Mac mini running macOS 27.2 beta 3 (build `26B5101f`). The observed impact is a local process causing an XNU panic and whole-machine reboot. This is the same independent PoC and the same assertion class previously observed on macOS 27.0.1; the precise XNU root cause and exploitability beyond availability loss remain unproved. No Apple report has been submitted.
+**Status:** Confirmed one controlled, non-administrator reproduction on the dedicated Mac mini running macOS 27.2 beta 3 (build `26B5101f`). The observed impact is a local process causing an XNU panic and whole-machine reboot. This is the same independent PoC and the same assertion class previously observed on macOS 27.0.1; the precise XNU root cause and exploitability beyond availability loss remain unproved. Apple received [report `OE1104436748583`](apple-af-unix-submission-receipt-2026-10-09.md).
 
 ## Controlled run
 
