@@ -107,13 +107,14 @@ then use a fresh work directory on hardware that may safely reboot:
   --workdir runs/unixsock-mutex-replay-new
 ```
 
-The gated fuzzing panic, isolated replay panics, and standalone panic belong to one
-internally deduplicated cluster of thirteen confirmed reports, not thirteen vulnerabilities.
+The gated fuzzing panic and isolated replays initially formed one internally
+deduplicated cluster. Later standalone, non-administrator, and lifecycle gate
+reports bring the reviewed total to fifteen reports, not fifteen vulnerabilities.
 The gated run's last completion marker was for case 96; case 97 was
 acknowledged, and a different next input survived in the remote pending file.
 The gated run alone does not identify its exact trigger. Isolated replays show
 that the original and four smaller inputs can each produce this panic. The
-essential step or steps, root cause, security impact, public duplicate status,
+essential step or steps, root cause, impact beyond denial of service, public duplicate status,
 and novelty remain unconfirmed. This is not labelled as a CVE or a confirmed
 zero-day.
 
@@ -146,8 +147,9 @@ match report 12. Original evidence is retained on the Mac at
 `evidence/unixsock-standalone-2026-10-08-2153/`; local evidence is excluded
 from Git. The stdout/stderr files did not survive reboot, and the panic
 prevented a return status. This confirms that the fuzzer framework is not
-required to observe the panic. Security impact and exploitability remain
-unconfirmed.
+required to observe the panic. A later run of the same binary as `nobody`
+confirmed local system-wide availability impact on build `26A434`; impact
+beyond denial of service remains unconfirmed.
 
 ## Public duplicate comparison
 
@@ -184,3 +186,18 @@ marker and any panic report. The first comparisons are `--shutdown rd` versus
 `--shutdown wr` with `--rights self --sender-close yes`. A file-only right or
 an open sender FD can then isolate the role of the queued socket reference.
 One normal return cannot establish that a variant is safe.
+
+## Later gated lifecycle case
+
+[`lifecycle-dgram-15-steps.case`](lifecycle-dgram-15-steps.case) is the exact
+256-byte second input preserved by a later gated run, SHA-256
+`acf50b75212e6cfb058b0ea5359c0a639fdcb7b6cf3cd3f146b589aa9cca73bb`.
+The run completed its first input and acknowledged this second input, but
+ended without its completion marker when the dedicated Mac panicked at
+22:27:51.085225 KST. The panic report SHA-256 is
+`c681874208a0d4b1748e814af13618718fbc7b88ed271404a4b544db705ad4d8`;
+all 22 slide-normalized LR frames match the existing cluster. The case uses a
+datagram socket and tries a self-right transfer, but it has **not** been
+isolated or reduced. The journal does not establish which case step, prior
+case effect, or cleanup action caused this duplicate panic. The raw report
+and journal stay outside Git.

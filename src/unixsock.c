@@ -366,6 +366,86 @@ static bool write_all(int fd, const void *data, size_t len) {
     return true;
 }
 
+static bool trace_record(int fd, const char *line) {
+    if (fd < 0) return true;
+    if (!write_all(fd, line, strlen(line))) {
+        if (!errno) errno = EIO;
+        return false;
+    }
+    return fsync(fd) == 0;
+}
+
+static bool trace_step(int fd, const char *phase, uint32_t index,
+                       const step_t *step) {
+    if (fd < 0) return true;
+    static const char *const actions[ACT_COUNT] = {
+        "send", "recv", "setopt", "getopt", "shutdown", "close",
+        "recreate", "poll"
+    };
+    char line[160];
+    int n = snprintf(line, sizeof(line),
+                     "phase=%s step=%" PRIu32 " action=%s(%u) target=%u "
+                     "option=%u length=%u\n",
+                     phase, index, actions[step->action],
+                     (unsigned)step->action, (unsigned)step->target,
+                     (unsigned)step->option, (unsigned)step->length);
+    if (n < 0 || (size_t)n >= sizeof(line)) {
+        errno = EOVERFLOW;
+        return false;
+    }
+    return trace_record(fd, line);
+}
+
+static int open_replay_trace(const config_t *cfg, const unixsock_case_t *tc,
+                             char *path, size_t cap) {
+    char name[128], header[128];
+    for (unsigned attempt = 0; attempt < 1024; attempt++) {
+        int n = snprintf(name, sizeof(name),
+                         "replay-unixsock-%016" PRIx64 "-%lld-%ld-%u.steps",
+                         input_hash(tc), (long long)time(NULL),
+                         (long)getpid(), attempt);
+        if (n < 0 || (size_t)n >= sizeof(name) ||
+            !path_join(path, cap, cfg->workdir, name)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            return -1;
+        }
+        int high_fd = fcntl(fd, F_DUPFD, 64);
+        if (high_fd < 0) {
+            int saved_errno = errno;
+            close(fd);
+            unlink(path);
+            errno = saved_errno;
+            return -1;
+        }
+        if (close(fd)) {
+            int saved_errno = errno;
+            close(high_fd);
+            unlink(path);
+            errno = saved_errno;
+            return -1;
+        }
+        fd = high_fd;
+        n = snprintf(header, sizeof(header),
+                     "input=%016" PRIx64 " version=%u steps=%u\n",
+                     input_hash(tc), tc->version, tc->step_count);
+        bool ok = n >= 0 && (size_t)n < sizeof(header) &&
+                  sync_directory(cfg->workdir) && trace_record(fd, header);
+        if (ok) return fd;
+        int saved_errno = errno ? errno : EIO;
+        close(fd);
+        unlink(path);
+        errno = saved_errno;
+        return -1;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
 /* The stdio gate is deliberately synchronous.  A case cannot reach the
    kernel until a separate receiver has durably stored its exact 256 bytes
    and replied with the matching sequence number.  All diagnostics use
@@ -851,7 +931,7 @@ static void do_poll(resources_t *r, const step_t *s, result_t *out) {
     if (p.revents & (POLLERR | POLLNVAL)) out->poll_bits |= 1U << (shift + 3);
 }
 
-static bool execute_case(unixsock_case_t *tc) {
+static bool execute_case_traced(unixsock_case_t *tc, int trace_fd) {
     fd_snapshot_t before = {0};
     if (!take_fd_snapshot(&before)) return false;
     fd_audit_checks++;
@@ -865,8 +945,13 @@ static bool execute_case(unixsock_case_t *tc) {
         (tc->reserved & CASE_SOCKET_SEND_TRAIT) != 0;
     bool socket_rights_possible = legacy_case || socket_rights_mode;
     bool socket_rights_budget = socket_rights_mode;
+    int trace_errno = 0;
     for (uint32_t i = 0; i < tc->step_count; i++) {
         const step_t *s = &tc->steps[i];
+        if (!trace_step(trace_fd, "before", i, s)) {
+            trace_errno = errno ? errno : EIO;
+            goto cleanup;
+        }
         unsigned target = s->target & 1U;
         switch (s->action) {
         case ACT_SEND:
@@ -904,7 +989,14 @@ static bool execute_case(unixsock_case_t *tc) {
         case ACT_POLL: do_poll(&r, s, &tc->result); break;
         default: break;
         }
+        if (!trace_step(trace_fd, "after", i, s)) {
+            trace_errno = errno ? errno : EIO;
+            goto cleanup;
+        }
     }
+    if (!trace_record(trace_fd, "phase=cleanup_begin\n"))
+        trace_errno = errno ? errno : EIO;
+cleanup:
     if (socket_rights_possible) {
         drain_socket_rights(r.sock[0]);
         drain_socket_rights(r.sock[1]);
@@ -925,21 +1017,33 @@ static bool execute_case(unixsock_case_t *tc) {
             fd_first_recovery_reported = true;
         }
     }
-    if (!recovered_ok) { errno = EIO; return false; }
+    if (!recovered_ok || trace_errno) {
+        errno = trace_errno ? trace_errno : EIO;
+        return false;
+    }
     tc->feedback = feedback_hash(&tc->result, tc->version, tc->reserved);
-    return true;
+    return trace_record(trace_fd, "phase=cleanup_complete\n");
+}
+
+static bool execute_case(unixsock_case_t *tc) {
+    return execute_case_traced(tc, -1);
 }
 
 /* Pending inputs have no recorded observation to compare against. */
-static int replay_case(unixsock_case_t *tc, bool *stored_feedback_valid) {
+static int replay_case_traced(unixsock_case_t *tc,
+                              bool *stored_feedback_valid, int trace_fd) {
     uint64_t saved_feedback = tc->feedback;
     result_t saved_result = tc->result;
     *stored_feedback_valid = saved_feedback != 0 &&
         saved_feedback == feedback_hash(&saved_result, tc->version, tc->reserved);
-    if (!execute_case(tc)) return -1;
+    if (!execute_case_traced(tc, trace_fd)) return -1;
     if (!saved_feedback) return 0;
     return *stored_feedback_valid && saved_feedback == tc->feedback &&
         memcmp(&saved_result, &tc->result, sizeof(saved_result)) == 0 ? 1 : 2;
+}
+
+static int replay_case(unixsock_case_t *tc, bool *stored_feedback_valid) {
+    return replay_case_traced(tc, stored_feedback_valid, -1);
 }
 
 static bool add_step(unixsock_case_t *tc, unsigned action, unsigned target,
@@ -1064,7 +1168,8 @@ static void usage(FILE *out) {
         "  odyssey-unixsock fuzz [--duration SECONDS] [--iterations N] "
         "[--workdir DIR] [--seed N] [--socket-rights] [--fd-audit] "
         "[--case-gate-stdio]\n"
-        "  odyssey-unixsock replay --case FILE [--workdir DIR] [--fd-audit]\n"
+        "  odyssey-unixsock replay --case FILE [--workdir DIR] [--fd-audit] "
+        "[--trace-steps]\n"
         "  odyssey-unixsock selftest\n\n"
         "Defaults: duration 60 seconds, iterations unlimited, "
         "workdir runs/unixsock.\n"
@@ -1072,6 +1177,8 @@ static void usage(FILE *out) {
         "permits one socket endpoint right per v2 case.\n"
         "Replay honors stored v1/v2 semantics; v1 may pass socket rights "
         "and an extra fd 0 in malformed mode 5.\n"
+        "--trace-steps writes and syncs each replay step before and after "
+        "execution to a unique file in the workdir.\n"
         "A pending-unixsock-PID.case is synchronized before each execution "
         "unless the case gate synchronizes the input before ACK.\n"
         "--case-gate-stdio reserves stdout for framed case records and stdin "
@@ -1295,6 +1402,7 @@ int main(int argc, char **argv) {
     cfg.seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
     const char *case_path = NULL;
     bool duration_set = false, iterations_set = false;
+    bool trace_steps = false;
     static const struct option options[] = {
         {"duration", required_argument, NULL, 'd'},
         {"iterations", required_argument, NULL, 'i'},
@@ -1304,6 +1412,7 @@ int main(int argc, char **argv) {
         {"socket-rights", no_argument, NULL, 'r'},
         {"fd-audit", no_argument, NULL, 'a'},
         {"case-gate-stdio", no_argument, NULL, 'g'},
+        {"trace-steps", no_argument, NULL, 't'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
@@ -1335,6 +1444,9 @@ int main(int argc, char **argv) {
         case 'g':
             if (!fuzz) { usage(stderr); return 2; }
             cfg.case_gate_stdio = true; break;
+        case 't':
+            if (fuzz) { usage(stderr); return 2; }
+            trace_steps = true; break;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
@@ -1360,10 +1472,28 @@ int main(int argc, char **argv) {
         if (!read_case(case_path, &tc)) {
             fprintf(stderr, "invalid case: %s\n", case_path); return 1;
         }
+        int trace_fd = -1;
+        char trace_path[PATH_MAX];
+        if (trace_steps) {
+            trace_fd = open_replay_trace(&cfg, &tc, trace_path,
+                                         sizeof(trace_path));
+            if (trace_fd < 0) { perror("step trace"); return 1; }
+            fprintf(stderr, "step trace: %s\n", trace_path);
+        }
         uint64_t stored_feedback = tc.feedback;
         bool stored_feedback_valid = false;
-        int replay_status = replay_case(&tc, &stored_feedback_valid);
-        if (replay_status < 0) { perror("unixsock setup"); return 1; }
+        int replay_status = replay_case_traced(&tc, &stored_feedback_valid,
+                                               trace_fd);
+        int replay_errno = errno;
+        if (trace_fd >= 0 && close(trace_fd)) {
+            perror("step trace close");
+            return 1;
+        }
+        errno = replay_errno;
+        if (replay_status < 0) {
+            perror(trace_steps ? "step trace or replay" : "unixsock setup");
+            return 1;
+        }
         print_result(&tc);
         if (stored_feedback) {
             printf("stored_feedback=%016" PRIx64 " stored_feedback_valid=%s "
