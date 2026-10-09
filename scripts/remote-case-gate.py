@@ -256,6 +256,8 @@ def remote_command(args: argparse.Namespace) -> str:
         command.append("--fd-audit")
     if args.skip_known_spin:
         command.append("--skip-known-spin")
+    if args.skip_known_panic:
+        command.append("--skip-known-panic")
     return "cd " + shlex.quote(args.remote_repo) + " && exec " + shlex.join(command)
 
 
@@ -290,6 +292,7 @@ def receive(args: argparse.Namespace) -> int:
         "socket_rights": args.socket_rights,
         "fd_audit": args.fd_audit,
         "skip_known_spin": args.skip_known_spin,
+        "skip_known_panic": args.skip_known_panic,
         "case_bytes": CASE_BYTES,
         "journal": JOURNAL,
         "remote_binary_sha256": args.remote_binary_sha256,
@@ -446,6 +449,8 @@ def main() -> int:
     run_parser.add_argument("--fd-audit", action="store_true")
     run_parser.add_argument("--skip-known-spin", action="store_true",
                             help="omit one internal AF_UNIX spin input shape from remote fuzzing")
+    run_parser.add_argument("--skip-known-panic", action="store_true",
+                            help="omit the observed AF_UNIX mutex panic input shape from remote fuzzing")
     run_parser.add_argument("--evidence-dir", type=Path, required=True)
     run_parser.add_argument("--remote-binary-sha256")
     run_parser.add_argument("--remote-commit")

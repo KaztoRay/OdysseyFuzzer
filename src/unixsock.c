@@ -37,7 +37,7 @@
 #define SOCKET_SEND_TRAIT_HASH_TAG UINT64_C(0x1ce492f6b9537ad0)
 #define CASE_GATE_HEADER_BYTES 20U
 #define CASE_GATE_MAGIC "ODG1"
-#define MAX_KNOWN_SPIN_SKIP_STREAK 4096U
+#define MAX_KNOWN_SHAPE_SKIP_STREAK 4096U
 
 enum {
     ACT_SEND, ACT_RECV, ACT_SETOPT, ACT_GETOPT, ACT_SHUTDOWN,
@@ -86,6 +86,7 @@ typedef struct {
     bool fd_audit;
     bool case_gate_stdio;
     bool skip_known_spin;
+    bool skip_known_panic;
 } config_t;
 
 typedef struct {
@@ -114,6 +115,7 @@ static bool fd_first_recovery_reported;
 static uint64_t corpus_reobserved;
 static uint64_t corpus_changed;
 static uint64_t skipped_known_spin;
+static uint64_t skipped_known_panic;
 static bool case_gate_enabled;
 static uint64_t case_gate_sequence;
 
@@ -387,6 +389,74 @@ static bool matches_internal_recv_spin_shape(const unixsock_case_t *tc) {
     return false;
 }
 
+/* A v2 socket-rights send uses at most one live endpoint in the whole case.
+   The first nonzero choice naming an open endpoint consumes that budget in
+   the original mode. In the send-trait mode, a failed send does not consume
+   it; without executing the input we can only say that it may still be
+   available. Return the actual/potential endpoint chosen for this send. */
+static int first_socket_right(const step_t *s, const bool open_sock[2]) {
+    unsigned mode = s->option % 7U;
+    if (mode == 0 || mode > 3) return -1;
+    unsigned count = 1U + (s->value % MAX_RIGHTS);
+    for (unsigned i = 0; i < count; i++) {
+        unsigned choice = (s->value >> (4U + i * 2U)) & 3U;
+        if (choice && open_sock[choice & 1U]) return (int)(choice & 1U);
+    }
+    return -1;
+}
+
+/* Opt-in quarantine for a stream-socket sequence observed in the mutex-panic
+   cluster: attempt to send a right to the sending endpoint itself, close it,
+   then shut down its peer. A second, longer gated input had a zero-byte send
+   and SHUT_RD, but its causal step is not established. Screen all payload
+   sizes and shutdown directions as a precaution. This static input screen
+   does not prove that any interleaved call succeeded or that the kernel root
+   cause is the same. Single-case replay intentionally bypasses it. */
+static bool matches_internal_mutex_panic_shape(const unixsock_case_t *tc) {
+    if (tc->version != CASE_VERSION ||
+        !(tc->reserved & CASE_SOCKET_RIGHTS)) return false;
+    bool open_sock[2] = {true, true};
+    bool stream = true;
+    bool eager_budget = true;
+    unsigned stage[2] = {0, 0}; /* 1: self-right sent; 2: sender closed */
+    for (uint32_t i = 0; i < tc->step_count; i++) {
+        const step_t *s = &tc->steps[i];
+        unsigned target = s->target & 1U;
+        unsigned peer = target ^ 1U;
+        if (s->action == ACT_RECREATE) {
+            open_sock[0] = open_sock[1] = true;
+            stream = (s->option & 1U) == 0;
+            stage[0] = stage[1] = 0;
+            continue;
+        }
+        if (s->action == ACT_SEND) {
+            int right = first_socket_right(s, open_sock);
+            bool budget = tc->reserved & CASE_SOCKET_SEND_TRAIT ?
+                true : eager_budget;
+            if (stream && open_sock[target] && open_sock[peer] &&
+                budget && right == (int)target)
+                stage[target] = 1;
+            if (!(tc->reserved & CASE_SOCKET_SEND_TRAIT) && right >= 0)
+                eager_budget = false;
+            continue;
+        }
+        if (s->action == ACT_CLOSE) {
+            if (open_sock[target] && stage[target] == 1) stage[target] = 2;
+            stage[peer] = 0;
+            open_sock[target] = false;
+            continue;
+        }
+        if (s->action == ACT_SHUTDOWN) {
+            if (stream && open_sock[target] && stage[peer] == 2)
+                return true;
+            /* shutdown on a closed endpoint only returns EBADF; it cannot
+               alter the queued self-right or the peer's shutdown state. */
+            if (open_sock[target]) stage[0] = stage[1] = 0;
+        }
+    }
+    return false;
+}
+
 static bool read_case(const char *path, unixsock_case_t *tc) {
     /* A corpus entry or replay path may be a FIFO or a symlink. Opening a
        FIFO normally can block before we ever get to validate its contents. */
@@ -596,22 +666,25 @@ static bool write_run_marker(const config_t *cfg, const char *name, int status) 
                      "started=%lld\nseed=%" PRIu64
                      "\ncase_version=%u\nsocket_rights=%u"
                      "\nsocket_send_trait=%u\ncase_gate=%u"
-                     "\nskip_known_spin=%u\n",
+                     "\nskip_known_spin=%u\nskip_known_panic=%u\n",
                     (long long)time(NULL), cfg->seed,
                     CASE_VERSION, cfg->socket_rights ? 1U : 0U,
                     cfg->socket_rights ? 1U : 0U,
                     cfg->case_gate_stdio ? 1U : 0U,
-                    cfg->skip_known_spin ? 1U : 0U);
+                    cfg->skip_known_spin ? 1U : 0U,
+                    cfg->skip_known_panic ? 1U : 0U);
     else
         n = dprintf(fd, "ended=%lld\nstatus=%d\nfd_checks=%" PRIu64
                     "\nfd_recovery_cases=%" PRIu64
                     "\nfd_recovered_total=%" PRIu64
                     "\ncorpus_reobserved=%" PRIu64
                     "\ncorpus_changed=%" PRIu64
-                    "\nskipped_known_spin=%" PRIu64 "\n",
+                    "\nskipped_known_spin=%" PRIu64
+                    "\nskipped_known_panic=%" PRIu64 "\n",
                     (long long)time(NULL), status, fd_audit_checks,
                     fd_recovery_cases, fd_recovered_total,
-                    corpus_reobserved, corpus_changed, skipped_known_spin);
+                    corpus_reobserved, corpus_changed, skipped_known_spin,
+                    skipped_known_panic);
     bool ok = n > 0 && fsync(fd) == 0;
     if (close(fd)) ok = false;
     if (ok) {
@@ -701,6 +774,11 @@ static bool load_corpus(const config_t *cfg, int pending_fd) {
             strcmp(ent->d_name, expected)) continue;
         if (cfg->skip_known_spin && matches_internal_recv_spin_shape(&tc)) {
             skipped_known_spin++;
+            continue;
+        }
+        if (cfg->skip_known_panic &&
+            matches_internal_mutex_panic_shape(&tc)) {
+            skipped_known_panic++;
             continue;
         }
         uint64_t saved_feedback = tc.feedback;
@@ -1224,7 +1302,7 @@ static void usage(FILE *out) {
     fprintf(out, "Usage:\n"
         "  odyssey-unixsock fuzz [--duration SECONDS] [--iterations N] "
         "[--workdir DIR] [--seed N] [--socket-rights] [--fd-audit] "
-        "[--case-gate-stdio] [--skip-known-spin]\n"
+        "[--case-gate-stdio] [--skip-known-spin] [--skip-known-panic]\n"
         "  odyssey-unixsock replay --case FILE [--workdir DIR] [--fd-audit] "
         "[--trace-steps]\n"
         "  odyssey-unixsock selftest\n\n"
@@ -1238,7 +1316,10 @@ static void usage(FILE *out) {
         "execution to a unique file in the workdir.\n"
         "--skip-known-spin omits one internal file-rights recvmsg spin "
         "input shape from fuzz and corpus loading; replay is unchanged. "
-        "After 4096 consecutive generated skips, fuzz stops with status 2.\n"
+        "--skip-known-panic omits the observed socket self-rights, close, "
+        "peer shutdown shape across payload sizes and directions. "
+        "After 4096 consecutive generated "
+        "shape skips, fuzz stops with status 2.\n"
         "A pending-unixsock-PID.case is synchronized before each execution "
         "unless the case gate synchronizes the input before ACK.\n"
         "--case-gate-stdio reserves stdout for framed case records and stdin "
@@ -1285,12 +1366,113 @@ static bool selftest_known_spin_matcher(void) {
     return !matches_internal_recv_spin_shape(&interleaved);
 }
 
+/* Pure input-shape checks: these inputs never enter execute_case(). */
+static bool selftest_known_panic_matcher(void) {
+    unixsock_case_t positive = {.magic=CASE_MAGIC, .version=CASE_VERSION,
+                                .reserved=CASE_SOCKET_RIGHTS};
+    if (!add_step(&positive, ACT_SEND, 0, 2, 23, UINT32_C(1991815144)) ||
+        !add_step(&positive, ACT_CLOSE, 0, 3, 85, UINT32_C(2702456299)) ||
+        !add_step(&positive, ACT_SHUTDOWN, 1, 2, 74,
+                  UINT32_C(1740312930)) ||
+        !valid_case(&positive) ||
+        !matches_internal_mutex_panic_shape(&positive)) return false;
+
+    unixsock_case_t control = positive;
+    control.reserved = CASE_SOCKET_RIGHTS | CASE_SOCKET_SEND_TRAIT;
+    if (!matches_internal_mutex_panic_shape(&control)) return false;
+    control.reserved = 0; /* file rights cannot self-reference */
+    if (matches_internal_mutex_panic_shape(&control)) return false;
+    control.version = LEGACY_CASE_VERSION; /* old format is not screened */
+    if (matches_internal_mutex_panic_shape(&control)) return false;
+    control = positive;
+    control.steps[0].option = 0; /* no control message */
+    if (matches_internal_mutex_panic_shape(&control)) return false;
+    control = positive;
+    control.steps[0].length = 0; /* newer gated input has zero payload */
+    if (!matches_internal_mutex_panic_shape(&control)) return false;
+    control = positive;
+    control.steps[0].value = UINT32_C(16); /* first right is peer */
+    if (matches_internal_mutex_panic_shape(&control)) return false;
+    control = positive;
+    control.steps[1].target = 1; /* peer closed instead of sender */
+    if (matches_internal_mutex_panic_shape(&control)) return false;
+    control = positive;
+    control.steps[2].target = 0; /* shutdown on closed sender */
+    if (matches_internal_mutex_panic_shape(&control)) return false;
+    control = positive;
+    control.steps[2].option = SHUT_RD; /* broader gated-input shape */
+    if (!matches_internal_mutex_panic_shape(&control)) return false;
+    control.steps[2].option = SHUT_WR;
+    if (!matches_internal_mutex_panic_shape(&control)) return false;
+
+    unixsock_case_t gated = {.magic=CASE_MAGIC, .version=CASE_VERSION,
+                             .reserved=CASE_SOCKET_RIGHTS |
+                                       CASE_SOCKET_SEND_TRAIT};
+    if (!add_step(&gated, ACT_SEND, 1, 1, 0,
+                  UINT32_C(1624307020)) ||
+        !add_step(&gated, ACT_CLOSE, 1, 4, 25,
+                  UINT32_C(2343284577)) ||
+        !add_step(&gated, ACT_SHUTDOWN, 0, 3, 54,
+                  UINT32_C(2551751229)) ||
+        !valid_case(&gated) ||
+        !matches_internal_mutex_panic_shape(&gated)) return false;
+    gated.steps[2].target = 1; /* shutdown on the closed sender */
+    if (matches_internal_mutex_panic_shape(&gated)) return false;
+
+    unixsock_case_t closed_shutdown = positive;
+    closed_shutdown.step_count = 2;
+    if (!add_step(&closed_shutdown, ACT_SHUTDOWN, 0, SHUT_RD, 0, 0) ||
+        !add_step(&closed_shutdown, ACT_SHUTDOWN, 1, SHUT_RDWR, 74,
+                  UINT32_C(1740312930)) ||
+        !matches_internal_mutex_panic_shape(&closed_shutdown)) return false;
+    closed_shutdown.steps[3].target = 0;
+    if (matches_internal_mutex_panic_shape(&closed_shutdown)) return false;
+
+    unixsock_case_t interleaved = positive;
+    interleaved.step_count = 1;
+    if (!add_step(&interleaved, ACT_RECV, 0, 3, 40, 0) ||
+        !add_step(&interleaved, ACT_CLOSE, 0, 3, 85,
+                  UINT32_C(2702456299)) ||
+        !add_step(&interleaved, ACT_SEND, 1, 1, 7, 0) ||
+        !add_step(&interleaved, ACT_SHUTDOWN, 1, 2, 74,
+                  UINT32_C(1740312930)) ||
+        !matches_internal_mutex_panic_shape(&interleaved)) return false;
+    interleaved.steps[2].action = ACT_RECREATE;
+    interleaved.steps[2].option = 0; /* new pair has no queued right */
+    if (matches_internal_mutex_panic_shape(&interleaved)) return false;
+
+    unixsock_case_t datagram = positive;
+    datagram.step_count = 0;
+    if (!add_step(&datagram, ACT_RECREATE, 0, 1, 0, 0) ||
+        !add_step(&datagram, ACT_SEND, 0, 2, 23,
+                  UINT32_C(1991815144)) ||
+        !add_step(&datagram, ACT_CLOSE, 0, 3, 85,
+                  UINT32_C(2702456299)) ||
+        !add_step(&datagram, ACT_SHUTDOWN, 1, 2, 74,
+                  UINT32_C(1740312930)) ||
+        matches_internal_mutex_panic_shape(&datagram)) return false;
+
+    unixsock_case_t budget = positive;
+    budget.step_count = 0;
+    if (!add_step(&budget, ACT_SEND, 0, 2, 1, 16) ||
+        !add_step(&budget, ACT_SEND, 0, 2, 23,
+                  UINT32_C(1991815144)) ||
+        !add_step(&budget, ACT_CLOSE, 0, 3, 85,
+                  UINT32_C(2702456299)) ||
+        !add_step(&budget, ACT_SHUTDOWN, 1, 2, 74,
+                  UINT32_C(1740312930)) ||
+        matches_internal_mutex_panic_shape(&budget)) return false;
+    budget.reserved |= CASE_SOCKET_SEND_TRAIT;
+    return matches_internal_mutex_panic_shape(&budget);
+}
+
 static int selftest(void) {
     char path[] = "/tmp/odyssey-unixsock-selftest.XXXXXX";
     if (!mkdtemp(path)) { perror("mkdtemp"); return 1; }
     config_t cfg = {0};
     snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", path);
-    bool ok = prepare_workdir(&cfg) && selftest_known_spin_matcher();
+    bool ok = prepare_workdir(&cfg) && selftest_known_spin_matcher() &&
+        selftest_known_panic_matcher();
     unixsock_case_t tc = {.magic=CASE_MAGIC, .version=CASE_VERSION}, loaded;
     add_step(&tc, ACT_SEND, 0, 1, 8, 0);
     add_step(&tc, ACT_RECV, 1, 4, 16, 0);
@@ -1513,6 +1695,7 @@ int main(int argc, char **argv) {
         {"fd-audit", no_argument, NULL, 'a'},
         {"case-gate-stdio", no_argument, NULL, 'g'},
         {"skip-known-spin", no_argument, NULL, 'k'},
+        {"skip-known-panic", no_argument, NULL, 'p'},
         {"trace-steps", no_argument, NULL, 't'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
@@ -1548,6 +1731,9 @@ int main(int argc, char **argv) {
         case 'k':
             if (!fuzz) { usage(stderr); return 2; }
             cfg.skip_known_spin = true; break;
+        case 'p':
+            if (!fuzz) { usage(stderr); return 2; }
+            cfg.skip_known_panic = true; break;
         case 't':
             if (fuzz) { usage(stderr); return 2; }
             trace_steps = true; break;
@@ -1641,7 +1827,7 @@ int main(int argc, char **argv) {
     clock_gettime(CLOCK_MONOTONIC, &start);
     uint64_t attempts = 0, executions = 0, discoveries = 0;
     uint64_t skipped_non_novel = 0;
-    unsigned known_spin_skip_streak = 0;
+    unsigned known_shape_skip_streak = 0;
     int status = 0;
     while (!stop_requested && (!cfg.iterations || executions < cfg.iterations) &&
            (!cfg.duration || elapsed_ms(&start) < cfg.duration * UINT64_C(1000))) {
@@ -1652,18 +1838,23 @@ int main(int argc, char **argv) {
         unixsock_case_t tc;
         generate_case(&tc, cfg.socket_rights);
         attempts++;
-        if (cfg.skip_known_spin && matches_internal_recv_spin_shape(&tc)) {
-            skipped_known_spin++;
-            if (++known_spin_skip_streak >= MAX_KNOWN_SPIN_SKIP_STREAK) {
-                fprintf(stderr, "known spin shape skipped %u consecutive "
+        bool skip_spin = cfg.skip_known_spin &&
+            matches_internal_recv_spin_shape(&tc);
+        bool skip_panic = !skip_spin && cfg.skip_known_panic &&
+            matches_internal_mutex_panic_shape(&tc);
+        if (skip_spin || skip_panic) {
+            if (skip_spin) skipped_known_spin++;
+            else skipped_known_panic++;
+            if (++known_shape_skip_streak >= MAX_KNOWN_SHAPE_SKIP_STREAK) {
+                fprintf(stderr, "known input shapes skipped %u consecutive "
                         "generated cases; stopping without progress\n",
-                        known_spin_skip_streak);
+                        known_shape_skip_streak);
                 status = 2;
                 break;
             }
             continue;
         }
-        known_spin_skip_streak = 0;
+        known_shape_skip_streak = 0;
         if (!write_pending(pending_fd, &tc, !case_gate_enabled)) {
             perror("pending case"); status = 1; break;
         }
@@ -1697,6 +1888,7 @@ int main(int argc, char **argv) {
            "attempts=%" PRIu64 " executions=%" PRIu64
            " discoveries=%" PRIu64 " skipped_non_novel=%" PRIu64
            " skipped_known_spin=%" PRIu64
+           " skipped_known_panic=%" PRIu64
            " corpus=%zu elapsed_ms=%" PRIu64
            " calls_per_second=%.1f seed=%" PRIu64
            " fd_checks=%" PRIu64 " fd_recovery_cases=%" PRIu64
@@ -1704,7 +1896,7 @@ int main(int argc, char **argv) {
            " corpus_reobserved=%" PRIu64
            " corpus_changed=%" PRIu64 "\n",
            attempts, executions, discoveries, skipped_non_novel,
-           skipped_known_spin, corpus_count, ms,
+           skipped_known_spin, skipped_known_panic, corpus_count, ms,
            ms ? (double)executions * 1000.0 / (double)ms : 0.0, cfg.seed,
            fd_audit_checks, fd_recovery_cases, fd_recovered_total,
            corpus_reobserved, corpus_changed);

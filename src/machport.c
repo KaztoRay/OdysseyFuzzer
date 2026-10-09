@@ -27,10 +27,16 @@
 #define MAX_SLOTS 8U
 #define MAX_CASES 32768U
 #define SEEN_SLOTS 262144U
+/* Ten zero-state features, 134 individual result bits, and bounded pairs:
+   sent x received, message traits x received, and lifecycle x refs. */
+#define MAX_FEEDBACK_FEATURES (10U + 134U + 12U * 12U + 19U * 12U + 6U * 16U)
 #define MAX_INLINE 96U
 #define MAX_OOL 64U
 #define RECEIVE_BYTES 512U
 #define MAX_CHECKPOINT_EVERY 1024U
+
+_Static_assert(MAX_FEEDBACK_FEATURES < SEEN_SLOTS,
+               "bounded features must fit the seen table");
 
 /* v2 SEND option bits. No receive right leaves this task. */
 #define SEND_MODE_MASK 3U
@@ -244,36 +250,75 @@ static uint64_t feedback_hash(const machport_case_t *tc) {
     return h ? h : 1;
 }
 
-static size_t feedback_features(const machport_case_t *tc, uint64_t out[14]) {
+static uint64_t feedback_feature_key(const machport_case_t *tc, uint64_t id) {
+    uint64_t domain = tc->version == CASE_VERSION_V2 ? V2_HASH_DOMAIN : 0;
+    return mix(UINT64_C(0x8ea046c2d91b753f) ^ domain ^ id);
+}
+
+static size_t append_bit_pairs(const machport_case_t *tc,
+                               uint64_t out[MAX_FEEDBACK_FEATURES], size_t n,
+                               uint64_t base, uint32_t left, unsigned left_bits,
+                               uint32_t right, unsigned right_bits) {
+    for (unsigned i = 0; i < left_bits; i++) {
+        if (!(left & (UINT32_C(1) << i))) continue;
+        for (unsigned j = 0; j < right_bits; j++) {
+            if (right & (UINT32_C(1) << j))
+                out[n++] = feedback_feature_key(tc,
+                    base + (uint64_t)i * right_bits + j);
+        }
+    }
+    return n;
+}
+
+static size_t feedback_features(const machport_case_t *tc,
+                                uint64_t out[MAX_FEEDBACK_FEATURES]) {
     const result_t *r = &tc->result;
-    const uint64_t fields[] = {
+    const uint32_t fields[] = {
         r->allocated, r->inserted, r->sent, r->received, r->qlimit,
         r->refs, r->lifecycle, r->errors, r->errors_by_action,
-        r->message_traits,
-        ((uint64_t)r->sent << 32) | r->received,
-        ((uint64_t)r->qlimit << 32) | r->errors,
-        ((uint64_t)r->lifecycle << 32) | r->refs,
-        ((uint64_t)r->message_traits << 32) | r->received
+        r->message_traits
     };
-    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
-        out[i] = mix((tc->version == CASE_VERSION_V2 ?
-            mix(mix((uint64_t)i + 1) ^ V2_HASH_DOMAIN) :
-            mix((uint64_t)i + 1)) ^ fields[i]);
-    return sizeof(fields) / sizeof(fields[0]);
+    const unsigned widths[] = {8, 8, 12, 12, 16, 16, 6, 10, 27, 19};
+    _Static_assert(sizeof(fields) / sizeof(fields[0]) ==
+                   sizeof(widths) / sizeof(widths[0]),
+                   "feedback field widths must stay aligned");
+    size_t n = 0;
+    uint64_t id = 1;
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if (!fields[i]) out[n++] = feedback_feature_key(tc, id);
+        id++;
+        for (unsigned bit = 0; bit < widths[i]; bit++, id++) {
+            if (fields[i] & (UINT32_C(1) << bit))
+                out[n++] = feedback_feature_key(tc, id);
+        }
+    }
+    n = append_bit_pairs(tc, out, n, id, r->sent, 12,
+                         r->received, 12);
+    id += 12U * 12U;
+    n = append_bit_pairs(tc, out, n, id, r->message_traits, 19,
+                         r->received, 12);
+    id += 19U * 12U;
+    n = append_bit_pairs(tc, out, n, id, r->lifecycle, 6,
+                         r->refs, 16);
+    return n;
 }
 
 static bool has_new_feature(const machport_case_t *tc) {
-    uint64_t features[14];
+    uint64_t features[MAX_FEEDBACK_FEATURES];
     size_t n = feedback_features(tc, features);
     for (size_t i = 0; i < n; i++)
         if (!seen_has(feature_seen, features[i])) return true;
     return false;
 }
 
-static void mark_features(const machport_case_t *tc) {
-    uint64_t features[14];
+static bool mark_features(const machport_case_t *tc) {
+    uint64_t features[MAX_FEEDBACK_FEATURES];
     size_t n = feedback_features(tc, features);
-    for (size_t i = 0; i < n; i++) seen_add(feature_seen, features[i]);
+    for (size_t i = 0; i < n; i++) {
+        if (!seen_add(feature_seen, features[i]) &&
+            !seen_has(feature_seen, features[i])) return false;
+    }
+    return true;
 }
 
 static bool path_join(char *out, size_t cap, const char *dir, const char *name) {
@@ -477,10 +522,11 @@ static int compare_dirent_names(const void *left, const void *right) {
     return strcmp(a->d_name, b->d_name);
 }
 
-static void load_corpus_directory(const char *directory) {
+static bool load_corpus_directory(const char *directory) {
     struct dirent **entries = NULL;
     int count = scandir(directory, &entries, NULL, NULL);
-    if (count < 0) return;
+    if (count < 0) return false;
+    bool ok = true;
     if (count > 1)
         qsort(entries, (size_t)count, sizeof(*entries), compare_dirent_names);
     for (int i = 0; i < count && corpus_count < MAX_CASES; i++) {
@@ -501,23 +547,30 @@ static void load_corpus_directory(const char *directory) {
         if (seen_has(input_seen, ih)) continue;
         if (seen_has(feedback_seen, tc.feedback) ||
             !has_new_feature(&tc)) {
-            seen_add(input_seen, ih);
-            seen_add(feedback_seen, tc.feedback);
+            if (!seen_add(input_seen, ih) ||
+                (!seen_has(feedback_seen, tc.feedback) &&
+                 !seen_add(feedback_seen, tc.feedback))) {
+                ok = false;
+                break;
+            }
             continue;
         }
-        if (!append_case(&tc)) break;
-        seen_add(input_seen, ih);
-        seen_add(feedback_seen, tc.feedback);
-        mark_features(&tc);
+        if (!append_case(&tc) || !seen_add(input_seen, ih) ||
+            !seen_add(feedback_seen, tc.feedback) || !mark_features(&tc)) {
+            ok = false;
+            break;
+        }
     }
     for (int i = 0; i < count; i++) free(entries[i]);
     free(entries);
+    return ok;
 }
 
-static void load_corpus(const config_t *cfg) {
-    if (cfg->seed_corpus[0]) load_corpus_directory(cfg->seed_corpus);
+static bool load_corpus(const config_t *cfg) {
+    if (cfg->seed_corpus[0] &&
+        !load_corpus_directory(cfg->seed_corpus)) return false;
     char dir[PATH_MAX];
-    if (path_join(dir, sizeof(dir), cfg->workdir, "corpus"))
+    return path_join(dir, sizeof(dir), cfg->workdir, "corpus") &&
         load_corpus_directory(dir);
 }
 
@@ -1186,12 +1239,60 @@ static bool selftest_destruct_slot(void) {
     return ok;
 }
 
+/* Check that combining already observed bits does not create a corpus case,
+   while a new bit or a new successful-send/receive pair still does. */
+static bool selftest_feedback_features(void) {
+    memset(feature_seen, 0, sizeof(feature_seen));
+    machport_case_t first = {.version=CASE_VERSION_V2};
+    first.result.qlimit = 1U;
+    bool ok = has_new_feature(&first) && mark_features(&first) &&
+              !has_new_feature(&first);
+    machport_case_t second = first;
+    second.result.qlimit = 2U;
+    if (ok) ok = has_new_feature(&second) && mark_features(&second);
+    machport_case_t combined = first;
+    combined.result.qlimit = 3U;
+    if (ok) ok = !has_new_feature(&combined);
+
+    machport_case_t send_only = {.version=CASE_VERSION_V2};
+    send_only.result.sent = 1U;
+    machport_case_t receive_only = {.version=CASE_VERSION_V2};
+    receive_only.result.received = 1U;
+    machport_case_t send_and_receive = send_only;
+    send_and_receive.result.received = 1U;
+    if (ok) ok = mark_features(&send_only) &&
+                 mark_features(&receive_only) &&
+                 has_new_feature(&send_and_receive) &&
+                 mark_features(&send_and_receive) &&
+                 !has_new_feature(&send_and_receive);
+    machport_case_t legacy = send_and_receive;
+    legacy.version = CASE_VERSION_V1;
+    if (ok) ok = has_new_feature(&legacy);
+
+    machport_case_t all_bits = {.version=CASE_VERSION_V2};
+    all_bits.result = (result_t){.allocated=0xffU, .inserted=0xffU,
+        .sent=0xfffU, .received=0xfffU, .qlimit=0xffffU,
+        .refs=0xffffU, .lifecycle=0x3fU, .errors=0x3ffU,
+        .errors_by_action=0x7ffffffU, .message_traits=0x7ffffU};
+    uint64_t features[MAX_FEEDBACK_FEATURES];
+    if (ok) ok = feedback_features(&all_bits, features) ==
+                 MAX_FEEDBACK_FEATURES - 10U;
+
+    if (ok) {
+        for (size_t i = 0; i < SEEN_SLOTS; i++)
+            feature_seen[i] = UINT64_MAX;
+        ok = !mark_features(&first); /* A full table must be reported. */
+    }
+    memset(feature_seen, 0, sizeof(feature_seen));
+    return ok;
+}
+
 static int selftest(bool allow_ool_ports) {
     char path[] = "/tmp/odyssey-machport-selftest.XXXXXX";
     if (!mkdtemp(path)) { perror("mkdtemp"); return 1; }
     config_t cfg = {.checkpoint_every=1};
     snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", path);
-    bool ok = prepare_workdir(&cfg);
+    bool ok = prepare_workdir(&cfg) && selftest_feedback_features();
     machport_case_t tc = {.magic=CASE_MAGIC, .version=CASE_VERSION_V1}, loaded;
     add_step(&tc, ACT_SEND, 0, 16, 0, 47);
     add_step(&tc, ACT_RECEIVE, 0, 3, 0, 0);
@@ -1234,8 +1335,8 @@ static int selftest(bool allow_ool_ports) {
     if (ok) ok = save_case(&cfg, &tc) == SAVE_NEW &&
         save_case(&cfg, &tc) == SAVE_EXISTS;
     if (ok) {
-        load_corpus(&cfg);
-        ok = corpus_count == 1 && seen_has(feedback_seen, tc.feedback) &&
+        ok = load_corpus(&cfg) && corpus_count == 1 &&
+            seen_has(feedback_seen, tc.feedback) &&
             seen_has(input_seen, input_hash(&tc)) &&
             !has_new_feature(&tc);
     }
@@ -1443,7 +1544,13 @@ int main(int argc, char **argv) {
         write_run_marker(&cfg, "run-end", 1);
         return 1;
     }
-    load_corpus(&cfg);
+    if (!load_corpus(&cfg)) {
+        fprintf(stderr, "could not load Mach port seed corpus\n");
+        close(pending_fd);
+        release_corpus();
+        write_run_marker(&cfg, "run-end", 1);
+        return 1;
+    }
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     uint64_t executions = 0, discoveries = 0, skipped_non_novel = 0;
@@ -1475,9 +1582,11 @@ int main(int argc, char **argv) {
         if (saved == SAVE_ERROR) {
             fprintf(stderr, "could not save corpus case\n"); status = 1; break;
         }
-        seen_add(input_seen, ih);
-        seen_add(feedback_seen, tc.feedback);
-        mark_features(&tc);
+        if (!seen_add(input_seen, ih) ||
+            !seen_add(feedback_seen, tc.feedback) || !mark_features(&tc)) {
+            fprintf(stderr, "Mach port feature table could not retain case\n");
+            status = 1; break;
+        }
         if (saved == SAVE_NEW) {
             discoveries++;
             if (!append_case(&tc)) {
