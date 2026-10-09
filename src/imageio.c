@@ -25,11 +25,13 @@
 #define CASE_HEADER 32U
 #define IMAGEIO_MAX_INPUT 16384U
 #define MAX_CASES 2048U
-#define MAX_SEEDS 32U
+#define MAX_SEEDS 64U
 #define SEEN_SLOTS 8192U
 #define DRAW_SIZE 64U
 #define MAX_DECLARED_DIM 4096U
 #define MAX_DECLARED_PIXELS UINT64_C(16777216)
+#define MAX_FULL_DIM 256U
+#define MAX_FULL_PIXELS UINT64_C(65536)
 
 typedef struct {
     uint8_t mode, seed;
@@ -47,7 +49,7 @@ typedef struct {
 typedef struct {
     uint8_t source, type, count, status, index_status;
     uint8_t width, height, depth, color, alpha, orientation;
-    uint8_t thumbnail, drawn, pixel_bucket;
+    uint8_t thumbnail, full_image, drawn, pixel_bucket;
     uint64_t feedback;
 } observation_t;
 
@@ -152,7 +154,7 @@ static void case_header(const image_case_t *tc, uint8_t out[CASE_HEADER]) {
 
 static bool valid_header(const uint8_t header[CASE_HEADER], image_case_t *tc) {
     if (memcmp(header, "OIMG", 4) || header[4] != CASE_VERSION ||
-        header[5] > 2 || header[7] || get32(header + 28) ||
+        header[5] > 3 || header[7] || get32(header + 28) ||
         get32(header + 24) != hash32(header, 24)) return false;
     tc->mode = header[5];
     tc->seed = header[6];
@@ -531,11 +533,20 @@ static bool builtin_seeds(void) {
     /* HEIC encoding is not installed on every host. External HEIC seed files
        remain usable where decoding is available without encoding support. */
     (void)encoded_seed(CFSTR("public.heic"));
+    /* Exercise full-image decoding for every format without changing the
+       existing thumbnail seed cases or their replay feedback. */
+    size_t thumbnail_seed_count = seed_count;
+    for (size_t i = 0; i < thumbnail_seed_count; i++) {
+        image_case_t full = *seeds[i];
+        full.mode = 3;
+        full.seed = (uint8_t)seed_count;
+        if (!append_case(seeds, &seed_count, MAX_SEEDS, &full)) return false;
+    }
     return true;
 }
 
 static bool add_seed_file(const char *path) {
-    if (seed_count >= MAX_SEEDS) return false;
+    if (seed_count > MAX_SEEDS - 2) return false;
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) return false;
     struct stat st;
@@ -549,7 +560,11 @@ static bool add_seed_file(const char *path) {
         ok = read_all(fd, tc.bytes, tc.size);
     }
     if (close(fd)) ok = false;
-    return ok && append_case(seeds, &seed_count, MAX_SEEDS, &tc);
+    if (!ok || !append_case(seeds, &seed_count, MAX_SEEDS, &tc))
+        return false;
+    tc.mode = 3;
+    tc.seed = (uint8_t)seed_count;
+    return append_case(seeds, &seed_count, MAX_SEEDS, &tc);
 }
 
 static void repair_png_crc(image_case_t *tc) {
@@ -614,7 +629,7 @@ static void mutate(image_case_t *tc) {
         }
     }
     if (rnd(8) != 0) repair_png_crc(tc);
-    if (rnd(3) == 0) tc->mode = (uint8_t)rnd(3);
+    if (rnd(3) == 0) tc->mode = (uint8_t)rnd(4);
     tc->feedback = 0;
 }
 
@@ -684,7 +699,23 @@ static uint64_t observation_hash(const observation_t *obs,
     uint64_t h = UINT64_C(0x29481523560a7e1d);
     for (size_t i = 0; i < sizeof(fields); i++)
         h = mix(h ^ ((uint64_t)fields[i] << ((i % 8) * 8)));
+    /* Keep modes 0..2 byte-for-byte compatible with saved feedback. */
+    if (tc->mode == 3) h = mix(h ^ obs->full_image);
     return h ? h : 1;
+}
+
+static void draw_image(decoder_t *decoder, CGImageRef image,
+                       observation_t *obs) {
+    CGContextClearRect(decoder->context,
+        CGRectMake(0, 0, DRAW_SIZE, DRAW_SIZE));
+    CGContextDrawImage(decoder->context,
+        CGRectMake(0, 0, DRAW_SIZE, DRAW_SIZE), image);
+    obs->drawn = 1;
+    uint32_t fingerprint = UINT32_C(2166136261);
+    for (size_t i = 0; i < DRAW_SIZE * DRAW_SIZE * 4; i += 257)
+        fingerprint = (fingerprint ^ decoder->pixels[i]) *
+            UINT32_C(16777619);
+    obs->pixel_bucket = (uint8_t)fingerprint;
 }
 
 static bool decoder_init(decoder_t *decoder) {
@@ -761,7 +792,7 @@ static observation_t observe(decoder_t *decoder, const image_case_t *tc) {
         obs.width = bucket(width);
         obs.height = bucket(height);
     }
-    if (tc->mode && count && width && height &&
+    if (tc->mode >= 1 && tc->mode <= 2 && count && width && height &&
         width <= MAX_DECLARED_DIM && height <= MAX_DECLARED_DIM &&
         width * height <= MAX_DECLARED_PIXELS) {
         CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0,
@@ -771,18 +802,24 @@ static observation_t observe(decoder_t *decoder, const image_case_t *tc) {
             if (tw > 0 && th > 0 && tw <= DRAW_SIZE && th <= DRAW_SIZE) {
                 obs.thumbnail = 1;
                 if (tc->mode == 2) {
-                    CGContextClearRect(decoder->context,
-                        CGRectMake(0, 0, DRAW_SIZE, DRAW_SIZE));
-                    CGContextDrawImage(decoder->context,
-                        CGRectMake(0, 0, DRAW_SIZE, DRAW_SIZE), image);
-                    obs.drawn = 1;
-                    uint32_t fingerprint = UINT32_C(2166136261);
-                    for (size_t i = 0; i < DRAW_SIZE * DRAW_SIZE * 4; i += 257)
-                        fingerprint = (fingerprint ^ decoder->pixels[i]) *
-                            UINT32_C(16777619);
-                    obs.pixel_bucket = (uint8_t)fingerprint;
+                    draw_image(decoder, image, &obs);
                 }
             }
+            CGImageRelease(image);
+        }
+    }
+    if (tc->mode == 3 && count && width && height &&
+        width <= MAX_FULL_DIM && height <= MAX_FULL_DIM &&
+        width * height <= MAX_FULL_PIXELS) {
+        CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0,
+            decoder->source_options);
+        if (image) {
+            /* Creation and bounded drawing are separate feedback signals. */
+            obs.full_image = 1;
+            size_t iw = CGImageGetWidth(image), ih = CGImageGetHeight(image);
+            if (iw && ih && iw <= MAX_FULL_DIM && ih <= MAX_FULL_DIM &&
+                iw * ih <= MAX_FULL_PIXELS)
+                draw_image(decoder, image, &obs);
             CGImageRelease(image);
         }
     }
@@ -818,6 +855,7 @@ static void usage(FILE *stream) {
           "  odyssey-imageio replay --case FILE [--workdir DIR]\n"
           "  odyssey-imageio selftest\n"
           "PNG, TIFF, GIF and JPEG seeds are included; HEIC is attempted.\n"
+          "Mode 3 performs bounded full-image decoding and drawing.\n"
           "Seed files\n"
           "must be regular files of 1..16384 bytes. A pending image case is\n"
           "written before every decode; fsync occurs every N cases (default 1).\n"
@@ -835,9 +873,12 @@ static int selftest(void) {
     int status = 0;
     for (size_t i = 0; i < seed_count; i++) {
         observation_t obs = observe(&decoder, seeds[i]);
-        printf("seed=%zu type=%u source=%u thumbnail=%u drawn=%u\n",
-               i, obs.type, obs.source, obs.thumbnail, obs.drawn);
-        if (!obs.source || !obs.type || !obs.thumbnail || !obs.drawn)
+        printf("seed=%zu mode=%u type=%u source=%u thumbnail=%u "
+               "full_image=%u drawn=%u\n", i, seeds[i]->mode, obs.type,
+               obs.source, obs.thumbnail, obs.full_image, obs.drawn);
+        if (!obs.source || !obs.type ||
+            (seeds[i]->mode == 3 ? !obs.full_image : !obs.thumbnail) ||
+            !obs.drawn)
             status = 1;
     }
     char scratch[] = "/tmp/odyssey-imageio-selftest.XXXXXX";
@@ -911,7 +952,9 @@ int main(int argc, char **argv) {
             snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", optarg);
             workdir_set = true; break;
         case 'f':
-            if (!fuzz || seed_file_count >= MAX_SEEDS - 5) {
+            /* Up to five built-in formats occupy two modes each; each
+               external file also contributes two intact seeds. */
+            if (!fuzz || seed_file_count >= (MAX_SEEDS - 10) / 2) {
                 usage(stderr); return 2;
             }
             seed_files[seed_file_count++] = optarg; break;
@@ -982,13 +1025,14 @@ int main(int argc, char **argv) {
             printf("feedback=%016" PRIx64 " mode=%u type=%u source=%u "
                    "count_bucket=%u status=%u index_status=%u "
                    "width_bucket=%u height_bucket=%u depth_bucket=%u "
-                   "color=%u alpha=%u orientation=%u thumbnail=%u "
+                   "color=%u alpha=%u orientation=%u thumbnail=%u full_image=%u "
                    "drawn=%u pixel_bucket=%u expected_feedback=%016" PRIx64
                    " match=%s\n",
                    obs.feedback, tc.mode, obs.type, obs.source, obs.count,
                    obs.status, obs.index_status, obs.width, obs.height,
                    obs.depth, obs.color, obs.alpha, obs.orientation,
-                   obs.thumbnail, obs.drawn, obs.pixel_bucket, tc.feedback,
+                   obs.thumbnail, obs.full_image, obs.drawn, obs.pixel_bucket,
+                   tc.feedback,
                    tc.feedback ? (tc.feedback == obs.feedback ? "yes" : "no") :
                                  "not_recorded");
         }

@@ -273,7 +273,7 @@ python3 scripts/summarize-profiles.py profiles/macos-26A434/profile-*.tsv
 
 ### ImageIO userland decoding
 
-`odyssey-imageio` mutates image bytes and exercises ImageIO source creation, properties, thumbnails, and bounded drawing in the fuzzer process. Built-in seeds cover PNG, TIFF, GIF, and JPEG; HEIC is attempted when the host can encode it. Supply additional regular image files of 1–16,384 bytes with repeatable `--seed-file FILE` options. This is a userland parser target; an ImageIO process crash is distinct from a kernel panic.
+`odyssey-imageio` mutates image bytes and exercises ImageIO source creation, properties, thumbnails, and bounded drawing in the fuzzer process. Mode 3 directly creates and draws a full image when its declared dimensions are at most 256 × 256 and 65,536 pixels; it checks the returned image dimensions again before drawing. Each built-in format and external seed file has both a thumbnail and a full-image seed. Built-in seeds cover PNG, TIFF, GIF, and JPEG; HEIC is attempted when the host can encode it. Supply additional regular image files of 1–16,384 bytes with repeatable `--seed-file FILE` options. Mode 3 uses the existing case format, and saved modes 0–2 retain their feedback and replay behavior. This is a userland parser target; an ImageIO process crash is distinct from a kernel panic.
 
 ```sh
 ./build/odyssey-imageio fuzz --duration 60 --workdir runs/imageio-001
