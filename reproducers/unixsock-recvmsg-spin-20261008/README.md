@@ -78,22 +78,30 @@ on the Mac.
 
 Each variant copies the positive three-step case and changes exactly one
 input byte. The 256-byte v2 layout, `reserved=0`, zero feedback and results,
-and every other step field are preserved. All three ran **once each** on the
-dedicated Mac, build `26A434`, and each trace ended with the final step's
-`after` marker and `cleanup_complete`.
+and every other step field are preserved. All five variants ran **once each**
+on the dedicated Mac, build `26A434`, and each trace ended with the final
+step's `after` marker and `cleanup_complete`. The final two variants were run
+separately after the first three.
 
 | Input | Single change from `candidate-3-steps.case` | SHA-256 | Single-run feedback | Trace SHA-256 |
 | --- | --- | --- | --- | --- |
 | [`variant-send0-no-control.case`](variant-send0-no-control.case) | Step 0 `option: 3 → 0`; zero-byte send has no `SCM_RIGHTS` control | `50637f6a1b5b87324787ed75fdf51e13c8192fd16c3de5a367b1fff7c691b1e0` | `11e6b48556956bdd` | `da4020a82e1f5f2817fb2c458a3db638fbd1ea582bae033045fe503b2e51eecc` |
 | [`variant-send1byte-right.case`](variant-send1byte-right.case) | Step 0 `length: 0 → 1`; one-byte send retains its `/dev/null` right | `505f22579b140f825ffd5164800363ced3338b7fcbbd67d9dd40533148db7b0d` | `e4bfe3ad207da399` | `981ca5811d2c05ab16e172f082a1e0aba643df821ad77794c8bbf2f3d0d597c4` |
 | [`variant-recv0-peek.case`](variant-recv0-peek.case) | Step 1 `value: 0x75d05502 → 0x75d05503`; zero-byte receive adds `MSG_PEEK` | `dd7240d2b02a738fec1714112c244fa1ef3f74d6ddf593f7efcdb13a882c3ad4` | `c58a51511238057c` | `6567c8e736167fc5f34a2d97c1ebbc4dcaa53b039c334b68f452074dbac41d21` |
+| [`variant-final-recv-no-peek.case`](variant-final-recv-no-peek.case) | Step 2 `value: 0x5eca8a35 → 0x5eca8a34`; final receive clears `MSG_PEEK` | `6aa90f3cbb5e5f3b0dfefb078c0d61e4b5dca477f1601874577fcd1bbc64890b` | `ea229582e60c0744` | `919af58f7ffe7cc78c0d86e3498f2a166bec3fa958171cbd95a7f10e34b40dc9` |
+| [`variant-final-peek-zero-length.case`](variant-final-peek-zero-length.case) | Step 2 `length: 54 → 0`; final `MSG_PEEK` has a zero-byte receive buffer | `45482ba00e9a842f3ac29f087266c1ffca42a785efd0431f6a849120710009fb` | `278d5ca6ae77b159` | `87bbb62acac7fdf545efea66e6256135b97d50770dd3780e5303b8b6c485a6df` |
 
 The raw cases and traces are outside Git at
 `runs/unixsock-recvspin-one-field-controls-20261009-evidence/` locally and
 `~/OdysseyFuzzer/evidence/unixsock-recvspin-one-field-controls-2026-10-09/`
-on the Mac. These single normal returns do not prove safety or the exact
-kernel cause. A zero-byte send without control data may queue no message, so
-that variant alone does not establish `SCM_RIGHTS` as the sole cause.
+on the Mac. The final two cases and traces are under
+`runs/unixsock-recvspin-final-step-controls-20261009-evidence/` locally and
+`~/OdysseyFuzzer/evidence/unixsock-recvspin-final-step-controls-2026-10-09/`
+on the Mac. Their case and trace hashes matched across copies. These five
+single normal returns support the older-XNU mechanism hypothesis but do not
+prove safety on repeated runs or the target kernel's exact cause. A zero-byte
+send without control data may queue no message, so that variant alone does
+not establish `SCM_RIGHTS` as the sole cause.
 
 ## Independent C reproducer as `nobody`
 

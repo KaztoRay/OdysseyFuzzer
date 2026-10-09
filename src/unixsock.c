@@ -37,6 +37,7 @@
 #define SOCKET_SEND_TRAIT_HASH_TAG UINT64_C(0x1ce492f6b9537ad0)
 #define CASE_GATE_HEADER_BYTES 20U
 #define CASE_GATE_MAGIC "ODG1"
+#define MAX_KNOWN_SPIN_SKIP_STREAK 4096U
 
 enum {
     ACT_SEND, ACT_RECV, ACT_SETOPT, ACT_GETOPT, ACT_SHUTDOWN,
@@ -84,6 +85,7 @@ typedef struct {
     bool socket_rights;
     bool fd_audit;
     bool case_gate_stdio;
+    bool skip_known_spin;
 } config_t;
 
 typedef struct {
@@ -111,6 +113,7 @@ static uint64_t fd_recovered_total;
 static bool fd_first_recovery_reported;
 static uint64_t corpus_reobserved;
 static uint64_t corpus_changed;
+static uint64_t skipped_known_spin;
 static bool case_gate_enabled;
 static uint64_t case_gate_sequence;
 
@@ -337,6 +340,53 @@ static bool valid_case(const unixsock_case_t *tc) {
     return true;
 }
 
+/* This is an opt-in fuzz quarantine for the confirmed file-rights input
+   shape, not a kernel-root-cause test or a public-duplicate classifier. It
+   intentionally keeps replay unrestricted for controlled regression work.
+   A case can interleave unrelated operations between the three stages. */
+static bool matches_internal_recv_spin_shape(const unixsock_case_t *tc) {
+    if (tc->version != CASE_VERSION || tc->reserved != 0) return false;
+    unsigned stage[2] = {0, 0};
+    for (uint32_t i = 0; i < tc->step_count; i++) {
+        const step_t *s = &tc->steps[i];
+        unsigned target = s->target & 1U;
+        if (s->action == ACT_RECREATE || s->action == ACT_CLOSE) {
+            stage[0] = stage[1] = 0;
+            continue;
+        }
+        if (s->action == ACT_SHUTDOWN) {
+            unsigned how = s->option % 3U;
+            if (how != SHUT_WR) stage[target] = 0;
+            if (how != SHUT_RD) stage[target ^ 1U] = 0;
+            continue;
+        }
+        if (s->action == ACT_SEND) {
+            unsigned peer = target ^ 1U;
+            if (s->length % (SEND_BYTES + 1U) == 0 &&
+                s->option % 7U == 3U) {
+                if (stage[peer] == 0) stage[peer] = 1;
+            } else if (stage[peer] == 1) {
+                stage[peer] = 0;
+            }
+            /* A later payload send to the same peer occurs in the positive
+               21-step case, so stage 2 survives sends. */
+        } else if (s->action == ACT_RECV) {
+            size_t length = s->length % (RECV_BYTES + 1U);
+            bool peek = (s->value & 1U) != 0;
+            if (stage[target] == 1 && length == 0 && !peek &&
+                s->option % 5U == 2U) {
+                stage[target] = 2;
+            } else if (stage[target] == 2 && length > 0 && peek &&
+                       s->option % 5U == 3U) {
+                return true;
+            } else if (!peek) {
+                stage[target] = 0;
+            }
+        }
+    }
+    return false;
+}
+
 static bool read_case(const char *path, unixsock_case_t *tc) {
     /* A corpus entry or replay path may be a FIFO or a symlink. Opening a
        FIFO normally can block before we ever get to validate its contents. */
@@ -545,20 +595,23 @@ static bool write_run_marker(const config_t *cfg, const char *name, int status) 
         n = dprintf(fd, "class=UnixSocketPublicAPI\nname=unixsock\ntype=0\n"
                      "started=%lld\nseed=%" PRIu64
                      "\ncase_version=%u\nsocket_rights=%u"
-                     "\nsocket_send_trait=%u\ncase_gate=%u\n",
+                     "\nsocket_send_trait=%u\ncase_gate=%u"
+                     "\nskip_known_spin=%u\n",
                     (long long)time(NULL), cfg->seed,
                     CASE_VERSION, cfg->socket_rights ? 1U : 0U,
                     cfg->socket_rights ? 1U : 0U,
-                    cfg->case_gate_stdio ? 1U : 0U);
+                    cfg->case_gate_stdio ? 1U : 0U,
+                    cfg->skip_known_spin ? 1U : 0U);
     else
         n = dprintf(fd, "ended=%lld\nstatus=%d\nfd_checks=%" PRIu64
                     "\nfd_recovery_cases=%" PRIu64
                     "\nfd_recovered_total=%" PRIu64
                     "\ncorpus_reobserved=%" PRIu64
-                    "\ncorpus_changed=%" PRIu64 "\n",
+                    "\ncorpus_changed=%" PRIu64
+                    "\nskipped_known_spin=%" PRIu64 "\n",
                     (long long)time(NULL), status, fd_audit_checks,
                     fd_recovery_cases, fd_recovered_total,
-                    corpus_reobserved, corpus_changed);
+                    corpus_reobserved, corpus_changed, skipped_known_spin);
     bool ok = n > 0 && fsync(fd) == 0;
     if (close(fd)) ok = false;
     if (ok) {
@@ -646,6 +699,10 @@ static bool load_corpus(const config_t *cfg, int pending_fd) {
         int n = snprintf(expected, sizeof(expected), "%016" PRIx64 ".case", ih);
         if (n < 0 || (size_t)n >= sizeof(expected) ||
             strcmp(ent->d_name, expected)) continue;
+        if (cfg->skip_known_spin && matches_internal_recv_spin_shape(&tc)) {
+            skipped_known_spin++;
+            continue;
+        }
         uint64_t saved_feedback = tc.feedback;
         result_t saved_result = tc.result;
         tc.feedback = 0;
@@ -1167,7 +1224,7 @@ static void usage(FILE *out) {
     fprintf(out, "Usage:\n"
         "  odyssey-unixsock fuzz [--duration SECONDS] [--iterations N] "
         "[--workdir DIR] [--seed N] [--socket-rights] [--fd-audit] "
-        "[--case-gate-stdio]\n"
+        "[--case-gate-stdio] [--skip-known-spin]\n"
         "  odyssey-unixsock replay --case FILE [--workdir DIR] [--fd-audit] "
         "[--trace-steps]\n"
         "  odyssey-unixsock selftest\n\n"
@@ -1179,10 +1236,53 @@ static void usage(FILE *out) {
         "and an extra fd 0 in malformed mode 5.\n"
         "--trace-steps writes and syncs each replay step before and after "
         "execution to a unique file in the workdir.\n"
+        "--skip-known-spin omits one internal file-rights recvmsg spin "
+        "input shape from fuzz and corpus loading; replay is unchanged. "
+        "After 4096 consecutive generated skips, fuzz stops with status 2.\n"
         "A pending-unixsock-PID.case is synchronized before each execution "
         "unless the case gate synchronizes the input before ACK.\n"
         "--case-gate-stdio reserves stdout for framed case records and stdin "
         "for ACKs. Use scripts/remote-case-gate.py to receive them.\n");
+}
+
+/* Pure shape checks only: none of these cases may reach execute_case(). */
+static bool selftest_known_spin_matcher(void) {
+    unixsock_case_t positive = {.magic=CASE_MAGIC, .version=CASE_VERSION};
+    if (!add_step(&positive, ACT_SEND, 0, 3, 0, UINT32_C(0xa8de22f5)) ||
+        !add_step(&positive, ACT_RECV, 1, 2, 0, UINT32_C(0x75d05502)) ||
+        !add_step(&positive, ACT_RECV, 1, 3, 54, UINT32_C(0x5eca8a35)) ||
+        !valid_case(&positive) || !matches_internal_recv_spin_shape(&positive))
+        return false;
+
+    unixsock_case_t control = positive;
+    control.steps[2].value &= ~UINT32_C(1); /* final recv without PEEK */
+    if (matches_internal_recv_spin_shape(&control)) return false;
+    control = positive;
+    control.steps[2].length = 0; /* final PEEK has no payload buffer */
+    if (matches_internal_recv_spin_shape(&control)) return false;
+    control = positive;
+    control.steps[0].option = 0; /* zero-byte send without rights */
+    if (matches_internal_recv_spin_shape(&control)) return false;
+    control = positive;
+    control.steps[0].length = 1; /* send with a payload */
+    if (matches_internal_recv_spin_shape(&control)) return false;
+    control = positive;
+    control.steps[1].value |= UINT32_C(1); /* zero-byte recv uses PEEK */
+    if (matches_internal_recv_spin_shape(&control)) return false;
+
+    unixsock_case_t interleaved = {.magic=CASE_MAGIC, .version=CASE_VERSION};
+    if (!add_step(&interleaved, ACT_SEND, 0, 3, 0,
+                  UINT32_C(0xa8de22f5)) ||
+        !add_step(&interleaved, ACT_RECV, 1, 2, 0,
+                  UINT32_C(0x75d05502)) ||
+        !add_step(&interleaved, ACT_SEND, 0, 3, 31,
+                  UINT32_C(0x64d06db9)) ||
+        !add_step(&interleaved, ACT_SHUTDOWN, 0, SHUT_RD, 0, 0) ||
+        !add_step(&interleaved, ACT_RECV, 1, 3, 54,
+                  UINT32_C(0x5eca8a35)) ||
+        !matches_internal_recv_spin_shape(&interleaved)) return false;
+    interleaved.steps[3].option = SHUT_WR;
+    return !matches_internal_recv_spin_shape(&interleaved);
 }
 
 static int selftest(void) {
@@ -1190,7 +1290,7 @@ static int selftest(void) {
     if (!mkdtemp(path)) { perror("mkdtemp"); return 1; }
     config_t cfg = {0};
     snprintf(cfg.workdir, sizeof(cfg.workdir), "%s", path);
-    bool ok = prepare_workdir(&cfg);
+    bool ok = prepare_workdir(&cfg) && selftest_known_spin_matcher();
     unixsock_case_t tc = {.magic=CASE_MAGIC, .version=CASE_VERSION}, loaded;
     add_step(&tc, ACT_SEND, 0, 1, 8, 0);
     add_step(&tc, ACT_RECV, 1, 4, 16, 0);
@@ -1412,6 +1512,7 @@ int main(int argc, char **argv) {
         {"socket-rights", no_argument, NULL, 'r'},
         {"fd-audit", no_argument, NULL, 'a'},
         {"case-gate-stdio", no_argument, NULL, 'g'},
+        {"skip-known-spin", no_argument, NULL, 'k'},
         {"trace-steps", no_argument, NULL, 't'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
@@ -1444,6 +1545,9 @@ int main(int argc, char **argv) {
         case 'g':
             if (!fuzz) { usage(stderr); return 2; }
             cfg.case_gate_stdio = true; break;
+        case 'k':
+            if (!fuzz) { usage(stderr); return 2; }
+            cfg.skip_known_spin = true; break;
         case 't':
             if (fuzz) { usage(stderr); return 2; }
             trace_steps = true; break;
@@ -1535,7 +1639,9 @@ int main(int argc, char **argv) {
     }
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    uint64_t executions = 0, discoveries = 0, skipped_non_novel = 0;
+    uint64_t attempts = 0, executions = 0, discoveries = 0;
+    uint64_t skipped_non_novel = 0;
+    unsigned known_spin_skip_streak = 0;
     int status = 0;
     while (!stop_requested && (!cfg.iterations || executions < cfg.iterations) &&
            (!cfg.duration || elapsed_ms(&start) < cfg.duration * UINT64_C(1000))) {
@@ -1545,6 +1651,19 @@ int main(int argc, char **argv) {
         }
         unixsock_case_t tc;
         generate_case(&tc, cfg.socket_rights);
+        attempts++;
+        if (cfg.skip_known_spin && matches_internal_recv_spin_shape(&tc)) {
+            skipped_known_spin++;
+            if (++known_spin_skip_streak >= MAX_KNOWN_SPIN_SKIP_STREAK) {
+                fprintf(stderr, "known spin shape skipped %u consecutive "
+                        "generated cases; stopping without progress\n",
+                        known_spin_skip_streak);
+                status = 2;
+                break;
+            }
+            continue;
+        }
+        known_spin_skip_streak = 0;
         if (!write_pending(pending_fd, &tc, !case_gate_enabled)) {
             perror("pending case"); status = 1; break;
         }
@@ -1575,14 +1694,17 @@ int main(int argc, char **argv) {
     }
     uint64_t ms = elapsed_ms(&start);
     fprintf(case_gate_enabled ? stderr : stdout,
-           "executions=%" PRIu64 " discoveries=%" PRIu64
-           " skipped_non_novel=%" PRIu64 " corpus=%zu elapsed_ms=%" PRIu64
+           "attempts=%" PRIu64 " executions=%" PRIu64
+           " discoveries=%" PRIu64 " skipped_non_novel=%" PRIu64
+           " skipped_known_spin=%" PRIu64
+           " corpus=%zu elapsed_ms=%" PRIu64
            " calls_per_second=%.1f seed=%" PRIu64
            " fd_checks=%" PRIu64 " fd_recovery_cases=%" PRIu64
            " fd_recovered_total=%" PRIu64
            " corpus_reobserved=%" PRIu64
            " corpus_changed=%" PRIu64 "\n",
-           executions, discoveries, skipped_non_novel, corpus_count, ms,
+           attempts, executions, discoveries, skipped_non_novel,
+           skipped_known_spin, corpus_count, ms,
            ms ? (double)executions * 1000.0 / (double)ms : 0.0, cfg.seed,
            fd_audit_checks, fd_recovery_cases, fd_recovered_total,
            corpus_reobserved, corpus_changed);
