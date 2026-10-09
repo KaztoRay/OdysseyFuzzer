@@ -58,17 +58,70 @@ Git at `runs/unixsock-recvmsg-spin-3step-20261009-evidence/` locally and
 
 These controls each omit one step from the positive three-step case. Every
 retained eight-byte step is unchanged; the v2 cases have `reserved=0`, zero
-feedback and result fields, and a fixed size of 256 bytes. **All three are
-untested.** A negative result would show only that the shorter sequence did
-not reproduce under that test's conditions.
+feedback and result fields, and a fixed size of 256 bytes. All three were run
+**once each** on the dedicated Mac after a clean boot. Every trace recorded
+the final operation's `after` marker and `cleanup_complete`. These single-run
+results do not prove safety or absolute minimality of the three-step case.
 
-| Input | Original steps retained | SHA-256 | Result |
-| --- | --- | --- | --- |
-| [`control-send0-recv0.case`](control-send0-recv0.case) | 6, 10 | `ff6865a91632c6a4dec5b89b1161a8100bfda12664388478b3d6aa714241b7e7` | Untested |
-| [`control-send0-peek54.case`](control-send0-peek54.case) | 6, 16 | `182258a1574aaa908a0b96d06e7a59735f64833d3461646a431b39e7c782b8c3` | Untested |
-| [`control-recv0-peek54.case`](control-recv0-peek54.case) | 10, 16 | `1b110228fe5a0f2e24e02792ca4179e8edb8b188a0ee9a0c9ed33594a2c5cee3` | Untested |
+| Input | Original steps retained | SHA-256 | Single-run feedback | Trace SHA-256 |
+| --- | --- | --- | --- | --- |
+| [`control-send0-recv0.case`](control-send0-recv0.case) | 6, 10 | `ff6865a91632c6a4dec5b89b1161a8100bfda12664388478b3d6aa714241b7e7` | `ce698a42f23f524d` | `25b9c036c0e42c2b345ddfef51f2c145923ed1abf64c3cb1795e00ce9a022810` |
+| [`control-send0-peek54.case`](control-send0-peek54.case) | 6, 16 | `182258a1574aaa908a0b96d06e7a59735f64833d3461646a431b39e7c782b8c3` | `2812a484adb9f682` | `7a8e058a18ef74c6cbac36f721de238af5d1bca647daa48721059db49d0f851f` |
+| [`control-recv0-peek54.case`](control-recv0-peek54.case) | 10, 16 | `1b110228fe5a0f2e24e02792ca4179e8edb8b188a0ee9a0c9ed33594a2c5cee3` | `c08984351a676e4c` | `c8ff848f060c8b9407ff6bcb47efbe4ef1ca3e4b24b89769019231d5018823ed` |
 
-The [`standalone-candidate.c`](standalone-candidate.c) is also untested. Run
-any candidate only on the dedicated Mac over SSH; it may leave a process that
-cannot be stopped without rebooting. The exact kernel cause, non-admin
-reachability, and public-issue overlap remain unknown.
+The raw control traces are outside Git at
+`runs/unixsock-recvspin-two-step-controls-20261009-evidence/` locally and
+`~/OdysseyFuzzer/evidence/unixsock-recvspin-two-step-controls-2026-10-09/`
+on the Mac.
+
+## Single-field three-step variants
+
+Each variant copies the positive three-step case and changes exactly one
+input byte. The 256-byte v2 layout, `reserved=0`, zero feedback and results,
+and every other step field are preserved. All three ran **once each** on the
+dedicated Mac, build `26A434`, and each trace ended with the final step's
+`after` marker and `cleanup_complete`.
+
+| Input | Single change from `candidate-3-steps.case` | SHA-256 | Single-run feedback | Trace SHA-256 |
+| --- | --- | --- | --- | --- |
+| [`variant-send0-no-control.case`](variant-send0-no-control.case) | Step 0 `option: 3 → 0`; zero-byte send has no `SCM_RIGHTS` control | `50637f6a1b5b87324787ed75fdf51e13c8192fd16c3de5a367b1fff7c691b1e0` | `11e6b48556956bdd` | `da4020a82e1f5f2817fb2c458a3db638fbd1ea582bae033045fe503b2e51eecc` |
+| [`variant-send1byte-right.case`](variant-send1byte-right.case) | Step 0 `length: 0 → 1`; one-byte send retains its `/dev/null` right | `505f22579b140f825ffd5164800363ced3338b7fcbbd67d9dd40533148db7b0d` | `e4bfe3ad207da399` | `981ca5811d2c05ab16e172f082a1e0aba643df821ad77794c8bbf2f3d0d597c4` |
+| [`variant-recv0-peek.case`](variant-recv0-peek.case) | Step 1 `value: 0x75d05502 → 0x75d05503`; zero-byte receive adds `MSG_PEEK` | `dd7240d2b02a738fec1714112c244fa1ef3f74d6ddf593f7efcdb13a882c3ad4` | `c58a51511238057c` | `6567c8e736167fc5f34a2d97c1ebbc4dcaa53b039c334b68f452074dbac41d21` |
+
+The raw cases and traces are outside Git at
+`runs/unixsock-recvspin-one-field-controls-20261009-evidence/` locally and
+`~/OdysseyFuzzer/evidence/unixsock-recvspin-one-field-controls-2026-10-09/`
+on the Mac. These single normal returns do not prove safety or the exact
+kernel cause. A zero-byte send without control data may queue no message, so
+that variant alone does not establish `SCM_RIGHTS` as the sole cause.
+
+## Independent C reproducer as `nobody`
+
+After a clean boot on 2026-10-09, [`standalone-candidate.c`](standalone-candidate.c)
+(source SHA-256 `1422dd77751914d30bd2a054b3d90aae956d35d3e702c90d784274751767037d`)
+was compiled on the dedicated Mac with `-Werror`. The resulting binary SHA-256
+was `77ae24ad0b9da8335c8bc47461ad2d84a14371d76d3bea8ac1bb06d10da32576`.
+It was run from `/Users/Shared` via `sudo -u nobody`; `ps` showed PID 1433
+with UID/GID `-2/-2` (`nobody`) and parent PID 1. The stderr evidence (SHA-256
+`967d4833a18f67ce8aadc323c657969fe7f98a415865ec8811272f1a848eae15`)
+recorded one visible right in a zero-byte receive, then stopped immediately
+before a positive-length `MSG_DONTWAIT|MSG_PEEK` receive. All 21 saved samples
+were in `__recvmsg` (sample SHA-256
+`a99a0363ea646beb3acc0c367d4437028d8922bd90658604e9d3969e38838598`).
+The process used approximately one CPU core for more than a minute and was
+still running after an administrator's `kill -KILL 1433` attempt. The kill
+command's return status was lost when SSH timed out. This confirms a local
+non-admin trigger for the observed sustained spin; effects on other workloads
+have not been measured.
+
+Recovery required an explicit `/sbin/shutdown -r now`. The report generated
+at 10:53:38 KST (SHA-256
+`113e8713a75d23be87f8804c7b6e40f5338f14645517e4405d29b9fd8c9ccac7`)
+is a **shutdown watchdog panic during that intentional reboot**, not a direct
+input-triggered panic. Raw evidence is outside Git at
+`runs/unixsock-recvmsg-spin-nobody-20261009-evidence/` locally and
+`~/OdysseyFuzzer/evidence/unixsock-recvmsg-spin-nobody-2026-10-09/` on the Mac.
+
+Run any candidate only on the dedicated Mac over SSH; it may leave a process
+that cannot be stopped without rebooting. The exact kernel cause, minimality,
+public-issue overlap, zero-day status, and bounty eligibility remain unknown.
