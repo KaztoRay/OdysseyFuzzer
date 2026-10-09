@@ -169,6 +169,30 @@ gives the hashes, process identity, control results, and limits. This proves
 reachability for the tested App Sandbox bundle and a local system-wide denial
 of service; it does not prove sandbox escape or a remote entry point.
 
+## Privilege and kernel-control boundary checks
+
+The existing [`standalone-shutdown-controls.c`](standalone-shutdown-controls.c)
+was run one factor at a time on beta build `26B5101f`. A queued self-socket
+right, closed sender endpoint, and `SHUT_RD` reproduced the exact 22-frame
+normalized beta `nobody` panic stack. `SHUT_WR` with that right, `SHUT_RD`
+with the sender still open, and `SHUT_RD` with a regular-file right did not
+panic in their single observed runs. See the [impact-boundary
+record](../../reports/af-unix-impact-boundary-2026-10-09.md) for the original
+panic hash and limits.
+
+[`afunix-boundary-oracle.c`](afunix-boundary-oracle.c) checks that a bounded
+AF_UNIX receive yields only the file descriptor intentionally sent and not a
+separate never-sent canary. Its second mode follows the original self-rights
+sequence until just before the fatal shutdown, then receives the queued
+rights. [`sandbox-boundary-check.c`](sandbox-boundary-check.c) runs that
+nonfatal mode in a signed App Sandbox bundle with
+[`SandboxBoundaryCheck-Info.plist`](SandboxBoundaryCheck-Info.plist) and checks
+the same-UID outside-container marker and credentials before and after. The
+single dedicated-Mac runs returned their expected results. Receiving rights
+or omitting shutdown changes the known panic condition, so these controls do
+not establish what would happen after the fatal path. No privilege escalation,
+sandbox escape, kernel memory control, or kernel code execution was observed.
+
 ## Public duplicate comparison
 
 As of 2026-10-08, the reviewed [macOS 27 security advisory](https://support.apple.com/en-us/149035)
