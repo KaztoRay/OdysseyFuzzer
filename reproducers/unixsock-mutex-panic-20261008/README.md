@@ -151,6 +151,24 @@ required to observe the panic. A later run of the same binary as `nobody`
 confirmed local system-wide availability impact on build `26A434`; impact
 beyond denial of service remains unconfirmed.
 
+## Beta build and App Sandbox scope
+
+The same standalone binary caused the `lock_mtx.c:165` panic and reboot as
+`nobody` on macOS 27.2 beta 3 (`26B5101f`). The [beta run
+record](../../reports/af-unix-beta3-local-dos-2026-10-09.md) preserves its
+original report and hash. A separate [`sandboxed-shutdown.c`](sandboxed-shutdown.c)
+wrapper includes the original trigger source and runs it only after an
+outside-container marker is denied. The associated
+[`SandboxedShutdown.entitlements`](SandboxedShutdown.entitlements) requests
+only App Sandbox, and [`SandboxedShutdown-Info.plist`](SandboxedShutdown-Info.plist)
+defines the test bundle. On the dedicated Mac, a same-UID unsigned control
+read that marker while the signed app received `EPERM`; the signed app then
+caused a matching panic and reboot. Its original panic report is kept outside
+Git. The [attack-scope record](../../reports/af-unix-beta3-sandbox-scope-2026-10-09.md)
+gives the hashes, process identity, control results, and limits. This proves
+reachability for the tested App Sandbox bundle and a local system-wide denial
+of service; it does not prove sandbox escape or a remote entry point.
+
 ## Public duplicate comparison
 
 As of 2026-10-08, the reviewed [macOS 27 security advisory](https://support.apple.com/en-us/149035)
