@@ -1,9 +1,9 @@
 {
   "af_unix_recvmsg_spin_26A434": {
     "evidence_kind": "process_liveness",
-    "classification": "reproducible_availability_candidate",
+    "classification": "confirmed_local_availability_defect",
     "public_known_status": "unconfirmed",
-    "security_impact": "under_assessment",
+    "security_impact": "confirmed_local_single_core_consumption_and_root_sigkill_persistence_30s",
     "os_version": "27.0.1",
     "os_build": "26A434",
     "kernel_version_marker": "xnu-13432.1.9",
@@ -32,8 +32,28 @@
       "root_sigkill_exit_status": "not_recorded",
       "process_persisted_after_root_sigkill": true
     },
+    "validated_non_admin_impact_run": {
+      "remote_evidence_dir": "~/OdysseyFuzzer/evidence/recvmsg-impact-uck5yn5y",
+      "local_ignored_evidence_dir": "runs/recvmsg-impact-20261009-evidence",
+      "manifest_sha256": "04fb719a62c2437e35ebb0120ac2d9e0ca4d0addb9e074a656aeb7f549b1cb7f",
+      "result_sha256": "deb56f22219d765e42923e2f8217098600ca5717bfabb94d867b4199b39f3792",
+      "kill_result_sha256": "200f8c50277c468df9ff864d30965dd1b9928a256bafd0c36f2e7ee537fac118",
+      "measurements_sha256": "16d148c31538dbfa13470638e020fe0009681ad3836a065f3aa6c02c65b21696",
+      "pid": 1783,
+      "uid": -2,
+      "gid": -2,
+      "root_sigkill_returned_success": true,
+      "alive_and_running_30s_after_sigkill": true,
+      "cpu_seconds_10s_after_sigkill": 69.55,
+      "cpu_seconds_30s_after_sigkill": 89.54,
+      "baseline_true_probes_succeeded": 20,
+      "active_true_probes_succeeded": 60,
+      "true_probe_slowdown_observed": false
+    },
     "recovery_context": {
       "watchdog_panic_report_sha256": "113e8713a75d23be87f8804c7b6e40f5338f14645517e4405d29b9fd8c9ccac7",
+      "additional_watchdog_panic_report_sha256": "1c682f4fff9e6fa341766a051c664c49dbc76947ac003e7d6294256a3f162b79",
+      "intentional_reboot_command_succeeded": true,
       "direct_trigger_panic": false
     }
   }

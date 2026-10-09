@@ -130,6 +130,37 @@ input-triggered panic. Raw evidence is outside Git at
 `runs/unixsock-recvmsg-spin-nobody-20261009-evidence/` locally and
 `~/OdysseyFuzzer/evidence/unixsock-recvmsg-spin-nobody-2026-10-09/` on the Mac.
 
+## Bounded availability impact check
+
+[`validate-impact.py`](validate-impact.py) has a benign `--preflight` mode and
+requires `--run --binary <verified-binary> --reboot-if-stuck` for a trigger.
+It accepts only the dedicated Mac address, macOS build `26A434`, root
+supervision, and the previously tested binary SHA-256
+`77ae24ad0b9da8335c8bc47461ad2d84a14371d76d3bea8ac1bb06d10da32576`.
+It runs the binary once with `nobody` credentials, records a 20-second baseline
+and 60-second one-Hz independent heartbeat and `/usr/bin/true` probe, saves a
+root `SIGKILL` syscall result, and samples the process 10 and 30 seconds later.
+Evidence is under a unique `~/OdysseyFuzzer/evidence/` directory outside Git.
+
+On the dedicated Mac, PID 1783 (`nobody`, UID/GID `-2`) consumed 99.5% CPU
+after 60 seconds. Root `os.kill(SIGKILL)` returned success at 11:28:04.774 KST
+on 2026-10-09. The same process was `Rs` at 99.8% CPU ten seconds later and
+100.0% thirty seconds later; its cumulative CPU time rose from `1:09.55` to
+`1:29.54` between those samples. The independent `/usr/bin/true` probe
+completed all 20 baseline and 60 active iterations without a timeout; its
+median latency was 15.116 ms before and 2.943 ms during the spin. Thus this
+run confirms a non-admin local availability defect with a persistent one-core
+cost and failure to terminate during the measured post-kill window. It did not
+demonstrate a trigger-caused system-wide outage or slowdown of that separate
+root probe.
+
+The harness requested recovery reboot only because the child remained alive.
+The resulting watchdog report (SHA-256
+`1c682f4fff9e6fa341766a051c664c49dbc76947ac003e7d6294256a3f162b79`)
+records shutdown in progress; it is separate from a direct trigger panic.
+Remote raw evidence is in `~/OdysseyFuzzer/evidence/recvmsg-impact-uck5yn5y/`,
+with an ignored local copy in `runs/recvmsg-impact-20261009-evidence/`.
+
 Run any candidate only on the dedicated Mac over SSH; it may leave a process
 that cannot be stopped without rebooting. The exact kernel cause, minimality,
 public-issue overlap, zero-day status, and bounty eligibility remain unknown.
