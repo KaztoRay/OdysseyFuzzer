@@ -34,14 +34,41 @@ for the evidence, limits, and next checks. Original journals and process
 samples stay outside Git at `runs/unixsock-file-rights-gate-20261008-2240-evidence/`
 and on the dedicated Mac at
 `~/OdysseyFuzzer/evidence/unixsock-file-rights-gate-2026-10-08-2240/`.
-The following reduced inputs were derived from the preserved case. **None has
-been executed or shown to reproduce the spin**:
+The following reduced inputs were derived from the preserved case. The
+three-step case was replayed alone on the dedicated Mac after a clean boot at
+10:37:23 KST on 2026-10-09 (PID 1450, UID 501). Its trace completed step 0
+zero-byte `send` and step 1 zero-byte `recv`, then ended before completion of
+step 2 `recv(1)` with target 1, option 3, length 54. The trace SHA-256 is
+`1cabd3184614e5ddaf15cb00b849e3e2ff4625026a6a4acc016f5763c649a62e`.
+All 76 saved samples were in `__recvmsg` (sample SHA-256
+`17250fe5454028d198ddb45fed569275cee5833ab1357ab4716d3f14e8ae88fb`).
+The process used approximately one CPU core and was still running after
+`SIGKILL` returned success. This is a **positive three-step reduction**, not
+proof that fewer steps cannot reproduce the issue. Its raw evidence is outside
+Git at `runs/unixsock-recvmsg-spin-3step-20261009-evidence/` locally and
+`~/OdysseyFuzzer/evidence/unixsock-recvmsg-spin-2026-10-09-3step/` on the Mac.
 
-| Input | Original steps retained | SHA-256 |
-| --- | --- | --- |
-| [`candidate-3-steps.case`](candidate-3-steps.case) | 6, 10, 16 | `24ccf6d0d8a80d73680b507d2fb2571f3f19e0198bd87931c6ffeba09c7d3f74` |
-| [`candidate-4-steps.case`](candidate-4-steps.case) | 6, 10, 14, 16 | `b13b29ac16a2e2f8db332fa2f39aca68c7db338716c7153af35ddd663557ae00` |
-| [`prefix-17-steps.case`](prefix-17-steps.case) | 0–16 | `52042c7e874821ba55572331a276564f32a06d3ea047757ab8f8db9aaef54e68` |
+| Input | Original steps retained | SHA-256 | Result |
+| --- | --- | --- | --- |
+| [`candidate-3-steps.case`](candidate-3-steps.case) | 6, 10, 16 | `24ccf6d0d8a80d73680b507d2fb2571f3f19e0198bd87931c6ffeba09c7d3f74` | Reproduced spin; minimality unproven |
+| [`candidate-4-steps.case`](candidate-4-steps.case) | 6, 10, 14, 16 | `b13b29ac16a2e2f8db332fa2f39aca68c7db338716c7153af35ddd663557ae00` | Untested |
+| [`prefix-17-steps.case`](prefix-17-steps.case) | 0–16 | `52042c7e874821ba55572331a276564f32a06d3ea047757ab8f8db9aaef54e68` | Untested |
 
-Run any candidate only on the dedicated Mac over SSH; it may leave a process
-that cannot be stopped without rebooting.
+## Two-step leave-one-out controls
+
+These controls each omit one step from the positive three-step case. Every
+retained eight-byte step is unchanged; the v2 cases have `reserved=0`, zero
+feedback and result fields, and a fixed size of 256 bytes. **All three are
+untested.** A negative result would show only that the shorter sequence did
+not reproduce under that test's conditions.
+
+| Input | Original steps retained | SHA-256 | Result |
+| --- | --- | --- | --- |
+| [`control-send0-recv0.case`](control-send0-recv0.case) | 6, 10 | `ff6865a91632c6a4dec5b89b1161a8100bfda12664388478b3d6aa714241b7e7` | Untested |
+| [`control-send0-peek54.case`](control-send0-peek54.case) | 6, 16 | `182258a1574aaa908a0b96d06e7a59735f64833d3461646a431b39e7c782b8c3` | Untested |
+| [`control-recv0-peek54.case`](control-recv0-peek54.case) | 10, 16 | `1b110228fe5a0f2e24e02792ca4179e8edb8b188a0ee9a0c9ed33594a2c5cee3` | Untested |
+
+The [`standalone-candidate.c`](standalone-candidate.c) is also untested. Run
+any candidate only on the dedicated Mac over SSH; it may leave a process that
+cannot be stopped without rebooting. The exact kernel cause, non-admin
+reachability, and public-issue overlap remain unknown.
