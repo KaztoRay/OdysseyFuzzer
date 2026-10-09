@@ -14,7 +14,7 @@ A local process running as `nobody` can panic and reboot a Mac mini by sending i
 
 - Dedicated Mac mini, arm64, macOS **27.0.1**, build **26A434**; XNU `xnu-13432.1.9~1/RELEASE_ARM64_T8112`; kernel UUID `95D4D299-EB6D-3F85-8B6D-B9F00605F492`.
 - A pre-run `csrutil status` check reported System Integrity Protection enabled. The independent non-administrator run was launched with `sudo -u nobody` solely to set the test process's identity. Its original panic report records the panicked process, PID 1626, as UID/GID `4294967294` (`nobody`) with `sudo` as parent.
-- Only this OS build and hardware configuration are claimed here. The latest public release and standard-configuration eligibility should be checked again before submission.
+- Only this OS build and hardware configuration are claimed here. As of 2026-10-09, Apple has published [macOS 27.2 beta 3 (26B5101f)](https://developer.apple.com/news/releases/?id=10052026c), which has **not** been tested. The finding's effect on the latest public beta and its bounty eligibility remain unconfirmed.
 
 ## Numbered reproduction steps
 
@@ -46,6 +46,10 @@ A local process running as `nobody` can panic and reboot a Mac mini by sending i
 | Exact three-step fuzzer input, independently positive twice | [`minimized-3-steps.case`](../reproducers/unixsock-mutex-panic-20261008/minimized-3-steps.case) | `49884c66db67524e4468bf9f25c85f3c11df88356592314fdf43689b985a6a39` |
 
 The first standalone run panicked at 2026-10-08 21:56:08.772408 KST. The non-administrator report has the same kernel UUID and assertion, and its first 22 slide-normalized kernel return-address frames match the earlier standalone report. Fifteen reviewed panic reports are treated as **one internal finding**, not fifteen vulnerabilities. The original reports remain outside Git because they may include device information; attach the original panic log and PoC files directly through Apple's portal after human review, as described in Apple's [report guidelines](https://security.apple.com/bounty/guidelines/).
+
+The mutex owner address in the non-administrator report's first panic line equals its `Panicked thread` address. This is consistent with a lock re-entry failure, but the exact XNU cause has not been established. The original panic report, rather than this interpretation, is the primary evidence.
+
+Two supplemental JPEGs are preserved privately under `runs/apple-submission-20261009-evidence/`: `panic-excerpt-window-capture.jpg` (SHA-256 `986f38adb0516d2fc25ee0ec58031809edfd1e6d04c4703c3f7785a7dc0aea0c`) and `preflight-window-capture.jpg` (SHA-256 `66e9cc262e32f33e71d713f0774da78a1632ef2fdd8649bd6eca84357adaafae`). These are **post-event screen captures of evidence opened in a text viewer**, not photographs of the live kernel panic. The readable excerpt was parsed from the original `.panic` and is included alongside it; the unmodified original `.panic` remains authoritative. A private attachment ZIP at `runs/apple-submission-20261009-evidence/apple-af-unix-panic-packet-20261009.zip` has SHA-256 `9616ed3f1c8e46eb9ac7146f37cee63543790a8432b3b18bfeda7209cc600669`.
 
 ## Limits and duplicate status
 
